@@ -20,6 +20,7 @@ function stubFetch(response: Response) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -70,5 +71,39 @@ describe('request', () => {
     stubFetch(respondWith(204));
 
     await expect(request('/api/v1/debts/debt-id', { method: 'DELETE' }, 'token')).resolves.toBeUndefined();
+  });
+
+  it('converts a request timeout into a retryable API error', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn((_: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('Request aborted.')), { once: true });
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = expect(request('/api/v1/dashboard')).rejects.toMatchObject({
+      message: 'A solicitação demorou mais que o esperado. Tente novamente.',
+      status: 408,
+    });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await result;
+  });
+
+  it('keeps the timeout active while reading the response body', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn((_: string, init?: RequestInit) => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('Response body aborted.')), { once: true });
+      }),
+    } as unknown as Response));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = expect(request('/api/v1/dashboard')).rejects.toMatchObject({
+      message: 'A solicitação demorou mais que o esperado. Tente novamente.',
+      status: 408,
+    });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await result;
   });
 });
