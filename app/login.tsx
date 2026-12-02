@@ -1,6 +1,15 @@
 import { Redirect } from 'expo-router';
 import { useState, type ComponentProps } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Keyboard,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 
 import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
@@ -32,6 +41,7 @@ export default function Login() {
 
   async function submit() {
     if (!email.trim() || !password) {
+      Keyboard.dismiss();
       setFeedback({
         title: 'Campos obrigatórios',
         message: 'Preencha seu e-mail e sua senha para entrar.',
@@ -43,10 +53,15 @@ export default function Login() {
     try {
       await signIn(email, password);
     } catch (error) {
+      Keyboard.dismiss();
       setFeedback(getLoginFeedback(error));
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function dismissFeedback() {
+    setFeedback(null);
   }
 
   return (
@@ -83,20 +98,48 @@ export default function Login() {
         >
           {submitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Entrar</Text>}
         </Pressable>
-        {feedback ? (
-          <View
-            accessibilityRole="alert"
-            accessibilityLiveRegion="polite"
-            style={[styles.feedback, { backgroundColor: colors.surfaceMuted, borderColor: colors.danger }]}
-          >
-            <Text style={[styles.feedbackTitle, { color: colors.text }]}>{feedback.title}</Text>
-            <Text style={[styles.feedbackMessage, { color: colors.textMuted }]}>{feedback.message}</Text>
-          </View>
-        ) : null}
       </View>
       <Text style={[styles.security, { color: colors.textMuted }]}>
         Sua sessão é protegida pelo armazenamento seguro do dispositivo.
       </Text>
+      <Modal
+        visible={feedback !== null}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={dismissFeedback}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={StyleSheet.absoluteFill} />
+          {feedback ? (
+            <View
+              accessibilityRole="alert"
+              accessibilityViewIsModal
+              importantForAccessibility="yes"
+              style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
+            >
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                style={[styles.modalIcon, { backgroundColor: colors.danger }]}
+              >
+                <Text style={styles.modalIconText}>!</Text>
+              </View>
+              <Text accessibilityLiveRegion="assertive" style={[styles.modalTitle, { color: colors.text }]}>
+                {feedback.title}
+              </Text>
+              <Text style={[styles.modalMessage, { color: colors.textMuted }]}>{feedback.message}</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={dismissFeedback}
+                style={[styles.modalButton, { backgroundColor: colors.primary }]}
+              >
+                <Text style={styles.modalButtonText}>Entendi</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
     </Screen>
   );
 }
@@ -143,18 +186,45 @@ const styles = StyleSheet.create({
   },
   buttonText: { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 16 },
   disabled: { opacity: 0.6 },
-  feedback: {
-    borderWidth: 1,
-    borderRadius: radius.component,
-    padding: 12,
-    gap: 4,
-  },
-  feedbackTitle: { fontFamily: 'Inter_700Bold', fontSize: 14 },
-  feedbackMessage: { fontFamily: 'Inter_400Regular', fontSize: 13, lineHeight: 18 },
   security: {
     fontFamily: 'Inter_400Regular',
     fontSize: 12,
     lineHeight: 18,
     textAlign: 'center',
   },
+  modalBackdrop: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 32,
+    backgroundColor: 'rgba(8, 17, 31, 0.62)',
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 380,
+    alignItems: 'center',
+    gap: 14,
+    padding: 24,
+    borderWidth: 1,
+    borderRadius: radius.card,
+    elevation: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.18,
+    shadowRadius: 22,
+  },
+  modalIcon: { width: 52, height: 52, alignItems: 'center', justifyContent: 'center', borderRadius: radius.pill },
+  modalIconText: { color: '#fff', fontFamily: 'Inter_800ExtraBold', fontSize: 26 },
+  modalTitle: { fontFamily: 'Inter_800ExtraBold', fontSize: 20, lineHeight: 26, textAlign: 'center' },
+  modalMessage: { fontFamily: 'Inter_400Regular', fontSize: 15, lineHeight: 22, textAlign: 'center' },
+  modalButton: {
+    width: '100%',
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+    borderRadius: radius.control,
+  },
+  modalButtonText: { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 15 },
 });
