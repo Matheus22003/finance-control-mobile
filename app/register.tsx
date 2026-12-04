@@ -47,6 +47,23 @@ export default function Register() {
     setStatusMessage(null);
   }
 
+  function handlePasswordChange(value: string) {
+    setPassword(value);
+    setFieldErrors(current => {
+      const confirmationErrorCleared = Boolean(
+        current.passwordConfirmation && value === passwordConfirmation,
+      );
+      if (!current.password && !confirmationErrorCleared) return current;
+
+      const next = { ...current };
+      delete next.password;
+      if (confirmationErrorCleared) delete next.passwordConfirmation;
+      return next;
+    });
+    setFormError(null);
+    setStatusMessage(null);
+  }
+
   async function submit() {
     const normalizedName = displayName.trim();
     const normalizedEmail = email.trim().toLowerCase();
@@ -165,7 +182,7 @@ export default function Register() {
               label="Senha"
               value={password}
               error={fieldErrors.password}
-              onChangeText={value => { setPassword(value); clearFieldError('password'); }}
+              onChangeText={handlePasswordChange}
               autoComplete="new-password"
               secureTextEntry
               hint="Use pelo menos 8 caracteres, com maiúscula, minúscula, número e símbolo."
@@ -213,7 +230,6 @@ export default function Register() {
 
 function getRegistrationErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 409) return 'Este e-mail já possui uma conta.';
     if (error.status === 400) return 'O cadastro foi recusado. Confira nome, e-mail e os requisitos da senha.';
     if (error.status === 429) return 'Muitas tentativas. Aguarde um pouco e tente novamente.';
     if (error.status === 408) return error.message;

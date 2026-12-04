@@ -200,6 +200,27 @@ describe('mobile account registration screen', () => {
     expect(testState.register).not.toHaveBeenCalled();
   });
 
+  it('clears a confirmation mismatch when editing the password to match', async () => {
+    const root = await renderRegister();
+    await fillForm(root, {
+      name: 'Taylor Example',
+      email: 'taylor@example.invalid',
+      password: 'ExamplePassword123!',
+      confirmation: 'DifferentPassword123!',
+    });
+
+    await submitForm(root);
+    expect(getByText(root, 'As senhas precisam ser iguais.')).toBeTruthy();
+
+    await act(async () => {
+      getByLabel(root, 'Senha').props.onChangeText?.('DifferentPassword123!');
+    });
+
+    expect(() => getByText(root, 'As senhas precisam ser iguais.')).toThrow();
+    expect(getByLabel(root, 'Confirme a senha').props.accessibilityHint).toBeUndefined();
+    expect(testState.register).not.toHaveBeenCalled();
+  });
+
   it('creates an account with normalized identity and presents email confirmation and resend', async () => {
     testState.register.mockResolvedValue({ email: 'taylor@example.invalid', message: 'Check your email.' });
     testState.resend.mockResolvedValue(undefined);
@@ -233,14 +254,16 @@ describe('mobile account registration screen', () => {
     expect(getByText(root, 'Se houver uma conta pendente para esse e-mail, enviaremos um novo link.')).toBeTruthy();
   });
 
-  it('shows duplicate-account errors and retains the form values', async () => {
+  it('shows a generic HTTP 409 error without disclosing account existence', async () => {
     testState.register.mockRejectedValue(new ApiError('Email already registered', 409));
     const root = await renderRegister();
     await fillForm(root);
 
     await submitForm(root);
 
-    expect(getByText(root, 'Este e-mail já possui uma conta.')).toBeTruthy();
+    const message = getTextContent(getByRole(root, 'alert'));
+    expect(message).toBe('Não foi possível criar sua conta agora. Tente novamente.');
+    expect(message).not.toContain('Email already registered');
     expect(getByLabel(root, 'Nome').props.value).toBe('Taylor Example');
     expect(getByLabel(root, 'E-mail').props.value).toBe('taylor@example.invalid');
     expect(getByLabel(root, 'Senha').props.value).toBe('ExamplePassword123!');
