@@ -32,7 +32,10 @@ vi.mock('react-native', async () => {
   };
 });
 
-vi.mock('expo-router', () => ({ Redirect: () => null }));
+vi.mock('expo-router', () => ({
+  Link: ({ children }: { children?: ReactNode }) => children,
+  Redirect: () => null,
+}));
 vi.mock('@/components/Brand', () => ({ Brand: () => null }));
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');

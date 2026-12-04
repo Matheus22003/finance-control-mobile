@@ -35,6 +35,11 @@ export async function request<T>(
       throw new ApiError(detail?.detail || detail?.title || 'Não foi possível concluir a solicitação.', response.status);
     }
     if (response.status === 204) return undefined as T;
+    if (response.status === 202) {
+      const body = await response.text();
+      if (!body.trim()) return undefined as T;
+      return JSON.parse(body) as T;
+    }
     return await response.json() as T;
   } catch (error) {
     if (controller.signal.aborted && !callerSignal?.aborted) {

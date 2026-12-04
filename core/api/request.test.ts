@@ -9,7 +9,7 @@ function respondWith(status: number, body: unknown = null): Response {
     ok: status >= 200 && status < 300,
     status,
     json: async () => body,
-    text: async () => JSON.stringify(body),
+    text: async () => (body === null ? '' : JSON.stringify(body)),
   } as unknown as Response;
 }
 
@@ -71,6 +71,21 @@ describe('request', () => {
     stubFetch(respondWith(204));
 
     await expect(request('/api/v1/debts/debt-id', { method: 'DELETE' }, 'token')).resolves.toBeUndefined();
+  });
+
+  it('parses json accepted responses', async () => {
+    stubFetch(respondWith(202, { email: 'new@example.com', message: 'Check your email.' }));
+
+    await expect(request('/api/v1/auth/register', { method: 'POST', body: '{}' })).resolves.toEqual({
+      email: 'new@example.com',
+      message: 'Check your email.',
+    });
+  });
+
+  it('resolves with undefined for empty 202 responses', async () => {
+    stubFetch(respondWith(202));
+
+    await expect(request('/api/v1/auth/resend-confirmation', { method: 'POST', body: '{}' })).resolves.toBeUndefined();
   });
 
   it('converts a request timeout into a retryable API error', async () => {
