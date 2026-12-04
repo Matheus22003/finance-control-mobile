@@ -1,4 +1,4 @@
-import { Redirect } from 'expo-router';
+import { Link, Redirect } from 'expo-router';
 import { useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
@@ -102,6 +102,14 @@ export default function Login() {
       <Text style={[styles.security, { color: colors.textMuted }]}>
         Sua sessão é protegida pelo armazenamento seguro do dispositivo.
       </Text>
+      <View style={styles.signupPrompt}>
+        <Text style={[styles.security, { color: colors.textMuted }]}>Ainda não tem uma conta?</Text>
+        <Link href="/register" asChild>
+          <Pressable accessibilityRole="link" accessibilityLabel="Criar conta" style={styles.signupLink}>
+            <Text style={[styles.signupLinkText, { color: colors.primary }]}>Criar conta</Text>
+          </Pressable>
+        </Link>
+      </View>
       <Modal
         visible={feedback !== null}
         transparent
@@ -192,6 +200,9 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     textAlign: 'center',
   },
+  signupPrompt: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: -8 },
+  signupLink: { minHeight: 44, justifyContent: 'center' },
+  signupLinkText: { fontFamily: 'Inter_700Bold', fontSize: 13 },
   modalBackdrop: {
     flex: 1,
     alignItems: 'center',

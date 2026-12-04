@@ -73,6 +73,7 @@ export default function RootLayout() {
       <PushRegistration />
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Screen name="login" />
+        <Stack.Screen name="register" />
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="create" options={{ presentation: 'modal' }} />
         <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
