@@ -221,7 +221,7 @@ describe('mobile account registration screen', () => {
     expect(testState.register).not.toHaveBeenCalled();
   });
 
-  it('creates an account with normalized identity and presents email confirmation and resend', async () => {
+  it('shows neutral next steps after registration and presents resend', async () => {
     testState.register.mockResolvedValue({ email: 'taylor@example.invalid', message: 'Check your email.' });
     testState.resend.mockResolvedValue(undefined);
     const root = await renderRegister();
@@ -240,8 +240,10 @@ describe('mobile account registration screen', () => {
       email: 'taylor@example.invalid',
       password: 'ExamplePassword123!',
     });
-    expect(getByText(root, 'Confirme seu e-mail')).toBeTruthy();
-    expect(getByText(root, 'Enviamos um link de confirmação para taylor@example.invalid.')).toBeTruthy();
+    expect(getByText(root, 'Próximos passos')).toBeTruthy();
+    expect(getByText(root, 'Se este endereço puder ser cadastrado, você receberá instruções por e-mail.')).toBeTruthy();
+    expect(getByText(root, 'Se já tiver uma conta, você pode entrar diretamente.')).toBeTruthy();
+    expect(() => getByText(root, 'Enviamos um link de confirmação para taylor@example.invalid.')).toThrow();
     expect(getByRole(root, 'link', 'Voltar ao login')).toBeTruthy();
 
     await act(async () => {
@@ -296,6 +298,6 @@ describe('mobile account registration screen', () => {
     });
 
     expect(getByText(root, 'Muitas tentativas. Aguarde um pouco e tente novamente.')).toBeTruthy();
-    expect(getByText(root, 'Enviamos um link de confirmação para taylor@example.invalid.')).toBeTruthy();
+    expect(getByText(root, 'Se este endereço puder ser cadastrado, você receberá instruções por e-mail.')).toBeTruthy();
   });
 });

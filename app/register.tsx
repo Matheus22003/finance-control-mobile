@@ -118,9 +118,9 @@ export default function Register() {
       </View>
       {registrationEmail ? (
         <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>Confirme seu e-mail</Text>
-          <Text style={[styles.body, { color: colors.textMuted }]}>Enviamos um link de confirmação para {registrationEmail}.</Text>
-          <Text style={[styles.body, { color: colors.textMuted }]}>Abra o link recebido e depois volte ao app para entrar.</Text>
+          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>Próximos passos</Text>
+          <Text style={[styles.body, { color: colors.textMuted }]}>Se este endereço puder ser cadastrado, você receberá instruções por e-mail.</Text>
+          <Text style={[styles.body, { color: colors.textMuted }]}>Se já tiver uma conta, você pode entrar diretamente.</Text>
           {statusMessage ? (
             <Text accessibilityRole="status" accessibilityLiveRegion="polite" style={[styles.status, { color: colors.positive }]}>
               {statusMessage}
