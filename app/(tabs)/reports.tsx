@@ -9,6 +9,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { downloadReportCsv, getReportOverview, type ReportOverview } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
+import { formatReportOutcome } from '@/core/finance/report-summary';
 import { palette, radius } from '@/constants/Colors';
 
 const WINDOW_MONTHS = 6;
@@ -128,7 +129,11 @@ export default function Reports() {
             <Text style={s.heroLabel}>Saldo do período</Text>
             <Text style={s.heroValue}>{money(report.finance.balance)}</Text>
             <Text style={s.heroLabel}>
-              Economia de {percent(report.finance.savingsRatePercentage)} em {report.monthCount} meses
+              {formatReportOutcome(
+                report.finance.balance,
+                report.finance.savingsRatePercentage,
+                report.monthCount,
+              )}
             </Text>
           </View>
 
