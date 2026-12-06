@@ -50,9 +50,21 @@ export function MobileTabBar({ state, descriptors, emitter, navigateToTab }: Bot
         onPress={() => router.push('/create')}
         style={[styles.create, { backgroundColor: c.primary, borderColor: c.canvas }]}
       >
-        <Text style={styles.plus}>+</Text>
+        <View style={styles.plusMark} pointerEvents="none">
+          <View style={styles.plusVertical} />
+          <View style={styles.plusHorizontal} />
+        </View>
       </Pressable>
     </View>
   );
 }
-const styles = StyleSheet.create({ bar: { height: 78, borderTopWidth: 1, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-around', paddingHorizontal: 3, paddingBottom: 10, position: 'relative' }, item: { minWidth: 51, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 2 }, glyph: { fontSize: 18, fontFamily: 'Inter_700Bold' }, label: { fontFamily: 'Inter_700Bold', fontSize: 9 }, create: { position: 'absolute', left: '50%', top: -25, marginLeft: -27, height: 54, width: 54, borderRadius: 27, borderWidth: 5, alignItems: 'center', justifyContent: 'center', elevation: 3 }, plus: { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 30, lineHeight: 32 } });
+const styles = StyleSheet.create({
+  bar: { height: 78, borderTopWidth: 1, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-around', paddingHorizontal: 3, paddingBottom: 10, position: 'relative' },
+  item: { minWidth: 51, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 2 },
+  glyph: { fontSize: 18, fontFamily: 'Inter_700Bold' },
+  label: { fontFamily: 'Inter_700Bold', fontSize: 9 },
+  create: { position: 'absolute', left: '50%', top: -25, marginLeft: -27, height: 54, width: 54, borderRadius: 27, borderWidth: 5, alignItems: 'center', justifyContent: 'center', elevation: 3 },
+  plusMark: { position: 'relative', width: 20, height: 20 },
+  plusVertical: { position: 'absolute', top: 0, left: 8.5, width: 3, height: 20, borderRadius: 2, backgroundColor: '#fff' },
+  plusHorizontal: { position: 'absolute', top: 8.5, left: 0, width: 20, height: 3, borderRadius: 2, backgroundColor: '#fff' },
+});
