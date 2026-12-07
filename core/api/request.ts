@@ -1,0 +1,53 @@
+import { apiUrl } from './config';
+
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  accessToken?: string | null,
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set('Accept', 'application/json');
+  headers.set('skip_zrok_interstitial', 'true');
+  if (options.body) headers.set('Content-Type', 'application/json');
+  if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const callerSignal = options.signal;
+  const abortFromCaller = () => controller.abort();
+  callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
+
+  try {
+    const response = await fetch(apiUrl(path), { ...options, headers, signal: controller.signal });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null) as { detail?: string; title?: string } | null;
+      throw new ApiError(detail?.detail || detail?.title || 'Não foi possível concluir a solicitação.', response.status);
+    }
+    if (response.status === 204) return undefined as T;
+    if (response.status === 202) {
+      const body = await response.text();
+      if (!body.trim()) return undefined as T;
+      return JSON.parse(body) as T;
+    }
+    return await response.json() as T;
+  } catch (error) {
+    if (controller.signal.aborted && !callerSignal?.aborted) {
+      throw new ApiError('A solicitação demorou mais que o esperado. Tente novamente.', 408);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    callerSignal?.removeEventListener('abort', abortFromCaller);
+  }
+}
