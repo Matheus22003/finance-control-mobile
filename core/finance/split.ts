@@ -27,15 +27,16 @@ export function parseAmountToCents(input: string): number | null {
 
   if (hasComma) {
     const [whole, ...rest] = cleaned.split(',');
-    if (rest.length > 1 || rest[0].length > 2) return null;
+    if (rest.length > 1 || rest[0].length > 2 || !isValidIntegerPart(whole)) return null;
     normalized = `${whole.replace(/\./g, '')}.${rest[0] || '0'}`;
   } else {
-    const dots = cleaned.split('.');
-    if (dots.length > 2) return null;
-    if (dots.length === 2 && dots[1].length <= 2) {
-      normalized = `${dots[0]}.${dots[1]}`;
-    } else {
+    const decimalMatch = /^(\d+)\.(\d{1,2})$/.exec(cleaned);
+    if (decimalMatch) {
+      normalized = `${decimalMatch[1]}.${decimalMatch[2]}`;
+    } else if (isValidGroupedInteger(cleaned)) {
       normalized = cleaned.replace(/\./g, '');
+    } else {
+      normalized = cleaned;
     }
   }
 
@@ -43,6 +44,14 @@ export function parseAmountToCents(input: string): number | null {
 
   const cents = toCents(Number(normalized));
   return cents > 0 ? cents : null;
+}
+
+function isValidIntegerPart(value: string): boolean {
+  return /^\d+$/.test(value) || isValidGroupedInteger(value);
+}
+
+function isValidGroupedInteger(value: string): boolean {
+  return /^\d{1,3}(?:\.\d{3})+$/.test(value);
 }
 
 /** Renders cents as a brazilian decimal amount, e.g. 123456 -> `1.234,56`. */
