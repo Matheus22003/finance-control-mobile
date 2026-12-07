@@ -7,8 +7,17 @@ describe('parseAmountToCents', () => {
     expect(parseAmountToCents('10')).toBe(1000);
     expect(parseAmountToCents('10,50')).toBe(1050);
     expect(parseAmountToCents('1.234,56')).toBe(123456);
+    expect(parseAmountToCents('1.234.567,89')).toBe(123456789);
+    expect(parseAmountToCents('1.234.567')).toBe(123456700);
     expect(parseAmountToCents('1234,5')).toBe(123450);
+    expect(parseAmountToCents('1234.5')).toBe(123450);
     expect(parseAmountToCents('0,99')).toBe(99);
+  });
+
+  it('rejects invalid thousands grouping', () => {
+    expect(parseAmountToCents('1.2.3,45')).toBeNull();
+    expect(parseAmountToCents('12.34,56')).toBeNull();
+    expect(parseAmountToCents('1.2.3')).toBeNull();
   });
 
   it('rejects zero, negatives, malformed and excess precision', () => {
