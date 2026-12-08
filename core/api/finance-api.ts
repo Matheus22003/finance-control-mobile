@@ -1,6 +1,34 @@
 import { apiUrl } from './config';
 import { request, ApiError } from './request';
 import { monthDateRange } from '@/core/finance/month';
+import type { TransactionConversionRequest } from '@/core/finance/transaction-edit';
+
+export type TransactionConversionResponse = {
+  sourceId: string;
+  sourceType: 'INCOME' | 'EXPENSE';
+  id: string;
+  type: 'INCOME' | 'EXPENSE';
+  description: string;
+  amount: number | string;
+  transactionDate: string;
+  category: string | null;
+  recurringTransactionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export function convertTransaction(
+  token: string,
+  id: string,
+  input: TransactionConversionRequest,
+): Promise<TransactionConversionResponse> {
+  return request<TransactionConversionResponse>(
+    `/api/v1/finance/transactions/${encodeURIComponent(id)}/conversion`,
+    { method: 'POST', body: JSON.stringify(input) },
+    token,
+  );
+}
+
 export type Dashboard={balance:number|string;totalIncome:number|string;totalExpenses:number|string};
 export type Income={id:string;description:string;amount:number|string;transactionDate:string;recurringTransactionId?:string|null;goalAllocatedAmount?:number|string};
 export type Expense={id:string;description:string;amount:number|string;transactionDate:string;category:string;recurringTransactionId?:string|null};
