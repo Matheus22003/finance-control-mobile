@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
@@ -6,6 +6,7 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { addGroupMember, getFriends, getGroup, removeGroupMember, type Friend, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 export default function GroupDetail() {
@@ -16,22 +17,33 @@ export default function GroupDetail() {
   const [friends, setFriends] = useState<Friend[]>([]);
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     try {
       const [nextGroup, nextFriends] = await Promise.all([
         authorizedRequest(token => getGroup(token, id)),
         authorizedRequest(getFriends),
       ]);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
       setGroup(nextGroup);
       setFriends(nextFriends);
     } catch {
+      if (!mounted.current || requestId !== loadRequestId.current) return;
       Alert.alert('Não foi possível abrir o grupo', 'Tente novamente.');
     } finally {
-      setLoading(false);
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
   }, [authorizedRequest, id]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useScreenRefresh(load, id ?? '');
 
   // The debt service only accepts member changes from the group owner.
   const isOwner = Boolean(group && user && group.createdByUserId === user.id);

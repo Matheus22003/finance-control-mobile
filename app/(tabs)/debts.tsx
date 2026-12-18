@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -7,6 +7,7 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { confirmPayment, getDebts, getDebtSummary, getPendingPayments, rejectPayment, type Debt, type DebtSummary, type Payment } from '@/core/api/debts-api';
 import { useAuth } from '@/core/auth/auth-context';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
@@ -18,14 +19,23 @@ export default function Debts() {
   const [debts, setDebts] = useState<Debt[]>([]);
   const [pendingPayments, setPendingPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(true);
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     try {
       const [nextSummary, nextDebts, nextPending] = await Promise.all([authorizedRequest(getDebtSummary), authorizedRequest(getDebts), authorizedRequest(getPendingPayments)]);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
       setSummary(nextSummary); setDebts(nextDebts); setPendingPayments(nextPending);
-    } catch { Alert.alert('Não foi possível carregar dívidas', 'Tente novamente em instantes.'); }
-    finally { setLoading(false); }
+    } catch {
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      Alert.alert('Não foi possível carregar dívidas', 'Tente novamente em instantes.');
+    } finally {
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+    }
   }, [authorizedRequest]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useScreenRefresh(load);
   async function decidePayment(payment: Payment, accepted: boolean) {
     try {
       await authorizedRequest(token => accepted ? confirmPayment(token, payment.debtId, payment.id) : rejectPayment(token, payment.debtId, payment.id));

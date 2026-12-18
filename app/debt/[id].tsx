@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router, useLocalSearchParams, Redirect } from 'expo-router';
 
@@ -7,6 +7,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { createPayment, getDebt, getDebtPayments, type Debt, type Payment } from '@/core/api/debts-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { localDate } from '@/core/finance/month';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
@@ -14,8 +15,23 @@ const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style
 export default function DebtDetail() {
   const { id } = useLocalSearchParams<{ id: string }>(); const colors = palette[useColorScheme() ?? 'light']; const { accessToken, isRestoring, authorizedRequest } = useAuth();
   const [debt, setDebt] = useState<Debt | null>(null); const [payments, setPayments] = useState<Payment[]>([]); const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => { try { const [nextDebt, nextPayments] = await Promise.all([authorizedRequest(token => getDebt(token, id)), authorizedRequest(token => getDebtPayments(token, id))]); setDebt(nextDebt); setPayments(nextPayments); } catch { Alert.alert('Não foi possível abrir a dívida', 'Tente novamente.'); } finally { setLoading(false); } }, [authorizedRequest, id]);
-  useEffect(() => { void load(); }, [load]);
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
+  const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
+    try {
+      const [nextDebt, nextPayments] = await Promise.all([authorizedRequest(token => getDebt(token, id)), authorizedRequest(token => getDebtPayments(token, id))]);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      setDebt(nextDebt); setPayments(nextPayments);
+    } catch {
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      Alert.alert('Não foi possível abrir a dívida', 'Tente novamente.');
+    } finally {
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+    }
+  }, [authorizedRequest, id]);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useScreenRefresh(load, id ?? '');
   async function pay(shareId: string, remaining: number | string) { try { await authorizedRequest(token => createPayment(token, id, shareId, { amount: Number(remaining), paymentDate: localDate(), note: null })); Alert.alert('Pagamento registrado', 'O pagamento foi enviado para confirmação quando necessário.'); void load(); } catch { Alert.alert('Não foi possível registrar', 'Tente novamente.'); } }
   if (isRestoring) return null;
   if (!accessToken) return <Redirect href="/login" />;

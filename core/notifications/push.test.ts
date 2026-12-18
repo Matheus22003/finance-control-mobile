@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   getPermissionsAsync: vi.fn(),
   requestPermissionsAsync: vi.fn(),
   getExpoPushTokenAsync: vi.fn(),
+  getLastNotificationResponseAsync: vi.fn(),
+  clearLastNotificationResponseAsync: vi.fn(),
   registerMobileDevice: vi.fn(),
   unregisterMobileDevice: vi.fn(),
 }));
@@ -24,6 +26,8 @@ vi.mock('expo-notifications', () => ({
   getExpoPushTokenAsync: mocks.getExpoPushTokenAsync,
   addNotificationResponseReceivedListener: mocks.notificationResponseListener,
   addNotificationReceivedListener: mocks.notificationReceivedListener,
+  getLastNotificationResponseAsync: mocks.getLastNotificationResponseAsync,
+  clearLastNotificationResponseAsync: mocks.clearLastNotificationResponseAsync,
 }));
 vi.mock('@/core/api/mobile-device-api', () => ({
   registerMobileDevice: mocks.registerMobileDevice,
@@ -38,6 +42,8 @@ const {
   getPermissionsAsync,
   requestPermissionsAsync,
   getExpoPushTokenAsync,
+  getLastNotificationResponseAsync,
+  clearLastNotificationResponseAsync,
   registerMobileDevice,
   unregisterMobileDevice,
 } = mocks;
@@ -47,18 +53,23 @@ import {
   getExpoPushToken,
   initializePushNotifications,
   mapNotificationResponseToRoute,
+  normalizeMobilePushPathname,
+  resetHandledNotificationResponsesForTests,
 } from '@/core/notifications/push';
 
-const response = (data: Record<string, unknown>) => ({
-  notification: { request: { content: { data } } },
+const response = (data: Record<string, unknown>, identifier?: string) => ({
+  notification: { request: { ...(identifier ? { identifier } : {}), content: { data } } },
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetHandledNotificationResponsesForTests();
   vi.mocked(Device).isDevice = true;
   getPermissionsAsync.mockResolvedValue({ granted: false, canAskAgain: true });
   requestPermissionsAsync.mockResolvedValue({ granted: true, canAskAgain: true });
   getExpoPushTokenAsync.mockResolvedValue({ data: 'ExponentPushToken[test]' });
+  getLastNotificationResponseAsync.mockResolvedValue(null);
+  clearLastNotificationResponseAsync.mockResolvedValue(undefined);
   registerMobileDevice.mockResolvedValue(undefined);
   unregisterMobileDevice.mockResolvedValue(undefined);
   notificationResponseListener.mockReturnValue({ remove: removeResponseListener });
@@ -96,6 +107,28 @@ describe('mapNotificationResponseToRoute', () => {
     expect(mapNotificationResponseToRoute(response({ route: '/debt/[id]', params: { id: 'debt-1' } }))).toEqual({
       pathname: '/debt/[id]',
       params: { id: 'debt-1' },
+    });
+  });
+
+  it('normalizes canonical BFF web routes to mobile routes while preserving mobile routes', () => {
+    expect(normalizeMobilePushPathname('/dashboard')).toBe('/(tabs)');
+    expect(normalizeMobilePushPathname('/finance')).toBe('/finances');
+    expect(normalizeMobilePushPathname('/social')).toBe('/friends');
+    expect(normalizeMobilePushPathname('/people')).toBe('/friends');
+    expect(normalizeMobilePushPathname('/debts')).toBe('/debts');
+    expect(normalizeMobilePushPathname('/(tabs)/debts')).toBe('/(tabs)/debts');
+
+    expect(mapNotificationResponseToRoute(response({ route: '/social' }))).toEqual({
+      pathname: '/friends',
+      params: undefined,
+    });
+    expect(mapNotificationResponseToRoute(response({ route: '/finance' }))).toEqual({
+      pathname: '/finances',
+      params: undefined,
+    });
+    expect(mapNotificationResponseToRoute(response({ route: '/dashboard' }))).toEqual({
+      pathname: '/(tabs)',
+      params: undefined,
     });
   });
 
@@ -149,6 +182,130 @@ describe('initializePushNotifications', () => {
 
     expect(onRoute).toHaveBeenCalledWith({ pathname: '/(tabs)/debts' });
     expect(onHint).toHaveBeenCalledOnce();
+  });
+
+  it('handles cold-start notification responses once and deduplicates matching listener events', async () => {
+    const onRoute = vi.fn();
+    const onHint = vi.fn();
+    const coldStartResponse = response({ route: '/finance' }, 'notif-1');
+    getLastNotificationResponseAsync.mockResolvedValue(coldStartResponse);
+
+    await initializePushNotifications({
+      accessToken: 'access-token',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+
+    const responseHandler = notificationResponseListener.mock.calls[0][0];
+    await responseHandler(coldStartResponse);
+
+    expect(onRoute).toHaveBeenCalledTimes(1);
+    expect(onRoute).toHaveBeenCalledWith({ pathname: '/finances', params: undefined });
+    expect(onHint).toHaveBeenCalledTimes(1);
+    expect(clearLastNotificationResponseAsync).toHaveBeenCalled();
+  });
+
+  it('does not replay a cold-start response across re-initializations after token rotation or re-login', async () => {
+    const onRoute = vi.fn();
+    const onHint = vi.fn();
+    const coldStartResponse = response({ route: '/finance' }, 'notif-1');
+    getLastNotificationResponseAsync.mockResolvedValue(coldStartResponse);
+
+    const first = await initializePushNotifications({
+      accessToken: 'access-token-1',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+    expect(clearLastNotificationResponseAsync).toHaveBeenCalledTimes(1);
+    expect(onRoute).toHaveBeenCalledTimes(1);
+    expect(onHint).toHaveBeenCalledTimes(1);
+
+    await first?.unregister();
+    const second = await initializePushNotifications({
+      accessToken: 'access-token-2',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+
+    expect(onRoute).toHaveBeenCalledTimes(1);
+    expect(onHint).toHaveBeenCalledTimes(1);
+
+    const responseHandler = notificationResponseListener.mock.calls[1][0];
+    await responseHandler(response({ route: '/debts' }, 'notif-2'));
+
+    expect(onRoute).toHaveBeenCalledTimes(2);
+    expect(onRoute).toHaveBeenLastCalledWith({ pathname: '/debts', params: undefined });
+    expect(onHint).toHaveBeenCalledTimes(2);
+    await second?.unregister();
+  });
+
+  it('does not replay a warm listener notification tap across re-initializations', async () => {
+    const onRoute = vi.fn();
+    const onHint = vi.fn();
+    const warmResponse = response({ route: '/social' }, 'notif-warm-1');
+
+    const first = await initializePushNotifications({
+      accessToken: 'access-token-1',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+
+    const responseHandler = notificationResponseListener.mock.calls[0][0];
+    await responseHandler(warmResponse);
+
+    expect(clearLastNotificationResponseAsync).toHaveBeenCalledTimes(1);
+    expect(onRoute).toHaveBeenCalledTimes(1);
+    expect(onRoute).toHaveBeenCalledWith({ pathname: '/friends', params: undefined });
+
+    await first?.unregister();
+    getLastNotificationResponseAsync.mockResolvedValue(warmResponse);
+
+    const second = await initializePushNotifications({
+      accessToken: 'access-token-2',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+
+    expect(onRoute).toHaveBeenCalledTimes(1);
+    expect(onHint).toHaveBeenCalledTimes(1);
+    await second?.unregister();
+  });
+
+  it('isolates cold-start routing errors so registration and cleanup remain intact', async () => {
+    const onRoute = vi.fn().mockRejectedValue(new Error('router not mounted'));
+    const onHint = vi.fn();
+    getLastNotificationResponseAsync.mockResolvedValue(response({ route: '/finance' }, 'notif-err'));
+
+    const registration = await initializePushNotifications({
+      accessToken: 'access-token',
+      installationId: 'installation-id',
+      platform: 'android',
+      appVersion: '1.0.1',
+      onRoute,
+      onHint,
+    });
+
+    expect(registration).not.toBeNull();
+    expect(onHint).toHaveBeenCalledTimes(1);
+
+    await registration?.unregister();
+    expect(removeResponseListener).toHaveBeenCalledOnce();
+    expect(removeReceivedListener).toHaveBeenCalledOnce();
   });
 
   it('reports token acquisition failures without exposing the error or token', async () => {
