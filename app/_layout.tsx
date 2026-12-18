@@ -6,17 +6,18 @@ import { Platform } from 'react-native';
 import { useEffect, useRef } from 'react';
 import 'react-native-reanimated';
 
-import { getDashboard } from '@/core/api/finance-api';
 import { AuthProvider, useAuth } from '@/core/auth/auth-context';
 import { getInstallationId } from '@/core/auth/secure-session';
 import { initializePushNotifications, type PushRegistration } from '@/core/notifications/push';
+import { RefreshProvider, useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 
 SplashScreen.preventAutoHideAsync();
 export { ErrorBoundary } from 'expo-router';
 
 function PushRegistration() {
   const router = useRouter();
-  const { accessToken, authorizedRequest, isRestoring } = useAuth();
+  const { accessToken, isRestoring } = useAuth();
+  const notifyRefreshHint = useNotifyRefreshHint();
   const registrationRef = useRef<PushRegistration | null>(null);
 
   useEffect(() => {
@@ -39,9 +40,10 @@ function PushRegistration() {
           appVersion: Constants.expoConfig?.version ?? '1.0.0',
           onRoute: target => router.push(target as never),
           onError: reason => console.warn(`[push] registration unavailable: ${reason}`),
-          // Push is only a hint. Screens reread their canonical BFF state after routing;
-          // this dashboard read also refreshes the authenticated session boundary.
-          onHint: () => authorizedRequest(getDashboard).then(() => undefined).catch(() => undefined),
+          // Push is only a hint; bump the refresh revision so focused screens reread canonical BFF state.
+          onHint: () => {
+            notifyRefreshHint();
+          },
         });
 
         if (!active) await registration?.unregister();
@@ -52,7 +54,7 @@ function PushRegistration() {
     })();
 
     return cleanup;
-  }, [accessToken, authorizedRequest, isRestoring, router]);
+  }, [accessToken, isRestoring, notifyRefreshHint, router]);
 
   return null;
 }
@@ -70,18 +72,20 @@ export default function RootLayout() {
 
   return (
     <AuthProvider>
-      <PushRegistration />
-      <Stack screenOptions={{ headerShown: false }}>
-        <Stack.Screen name="login" />
-        <Stack.Screen name="register" />
-        <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="create" options={{ presentation: 'modal' }} />
-        <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
-        <Stack.Screen name="debt/[id]" />
-        <Stack.Screen name="group/[id]" />
-        <Stack.Screen name="settlement" />
-        <Stack.Screen name="transaction-edit" />
-      </Stack>
+      <RefreshProvider>
+        <PushRegistration />
+        <Stack screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="login" />
+          <Stack.Screen name="register" />
+          <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="create" options={{ presentation: 'modal' }} />
+          <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
+          <Stack.Screen name="debt/[id]" />
+          <Stack.Screen name="group/[id]" />
+          <Stack.Screen name="settlement" />
+          <Stack.Screen name="transaction-edit" />
+        </Stack>
+      </RefreshProvider>
     </AuthProvider>
   );
 }

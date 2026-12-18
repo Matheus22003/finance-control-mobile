@@ -85,6 +85,17 @@ function routeParams(value: unknown): Record<string, string> | undefined {
   return Object.keys(params).length > 0 ? params : undefined;
 }
 
+const ROUTE_ALIASES: Record<string, string> = {
+  '/dashboard': '/(tabs)',
+  '/finance': '/finances',
+  '/social': '/friends',
+  '/people': '/friends',
+};
+
+export function normalizeMobilePushPathname(pathname: string): string {
+  return ROUTE_ALIASES[pathname] ?? pathname;
+}
+
 export function mapNotificationResponseToRoute(
   response: NotificationResponseLike,
 ): PushRouteTarget | null {
@@ -96,7 +107,7 @@ export function mapNotificationResponseToRoute(
   }
 
   return {
-    pathname,
+    pathname: normalizeMobilePushPathname(pathname),
     params: routeParams(data.params ?? data.routeParams),
   };
 }
@@ -134,18 +145,36 @@ export async function initializePushNotifications(
     return null;
   }
 
+  let unregistered = false;
+  let lastHandledResponseId: string | null = null;
+  const handleNotificationResponse = async (response: NotificationResponseLike) => {
+    if (unregistered) return;
+    const identifier = (response as { notification?: { request?: { identifier?: unknown } } })
+      .notification?.request?.identifier;
+    if (typeof identifier === 'string') {
+      if (lastHandledResponseId === identifier) return;
+      lastHandledResponseId = identifier;
+    }
+
+    const target = mapNotificationResponseToRoute(response);
+    if (target) await options.onRoute(target);
+    await options.onHint?.(response);
+  };
+
   const responseSubscription = Notifications.addNotificationResponseReceivedListener(response => {
-    void (async () => {
-      const target = mapNotificationResponseToRoute(response);
-      if (target) await options.onRoute(target);
-      await options.onHint?.(response);
-    })();
+    void handleNotificationResponse(response);
   });
   const receivedSubscription = Notifications.addNotificationReceivedListener(notification => {
     void options.onHint?.(notification);
   });
 
-  let unregistered = false;
+  if (typeof Notifications.getLastNotificationResponseAsync === 'function') {
+    const initialResponse = await Notifications.getLastNotificationResponseAsync().catch(() => null);
+    if (initialResponse) {
+      await handleNotificationResponse(initialResponse);
+    }
+  }
+
   return {
     pushToken,
     async unregister() {
