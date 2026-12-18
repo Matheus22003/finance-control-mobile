@@ -13,6 +13,7 @@ const testState = vi.hoisted(() => ({
   focused: true,
   focusListeners: new Set<(focused: boolean) => void>(),
   getDashboard: vi.fn(),
+  getReportOverview: vi.fn(),
   routerPush: vi.fn(),
   signOut: vi.fn(),
 }));
@@ -40,6 +41,7 @@ vi.mock('react-native', async () => {
     },
     Pressable: host('Pressable'),
     RefreshControl: host('RefreshControl'),
+    Share: { share: vi.fn() },
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
     View: host('View'),
@@ -68,6 +70,14 @@ vi.mock('expo-router', async () => {
 });
 
 vi.mock('expo-symbols', () => ({ SymbolView: () => null }));
+vi.mock('expo-file-system', () => ({
+  File: class {},
+  Paths: { cache: '/cache' },
+}));
+vi.mock('expo-sharing', () => ({
+  isAvailableAsync: vi.fn().mockResolvedValue(false),
+  shareAsync: vi.fn(),
+}));
 vi.mock('@/components/Brand', () => ({ Brand: () => null }));
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');
@@ -80,6 +90,8 @@ vi.mock('@/core/api/mobile-device-api', () => ({ sendMobilePushTest: vi.fn() }))
 vi.mock('@/core/notifications/push-test-availability', () => ({ isPushTestEnabled: () => false }));
 vi.mock('@/core/api/finance-api', () => ({
   getDashboard: testState.getDashboard,
+  getReportOverview: testState.getReportOverview,
+  downloadReportCsv: vi.fn(),
 }));
 vi.mock('@/core/auth/auth-context', () => ({
   useAuth: () => ({
@@ -95,6 +107,7 @@ vi.mock('@/core/auth/auth-context', () => ({
 }));
 
 import Home from '@/app/(tabs)/index';
+import Reports from '@/app/(tabs)/reports';
 import { RefreshProvider, useNotifyRefreshHint, useScreenRefresh } from '@/core/refresh/refresh-context';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -149,6 +162,7 @@ describe('screen refresh coordination', () => {
     testState.appStateListeners.clear();
     testState.focusListeners.clear();
     testState.getDashboard.mockReset();
+    testState.getReportOverview.mockReset();
     testState.routerPush.mockReset();
     testState.signOut.mockReset();
   });
@@ -335,5 +349,94 @@ describe('screen refresh coordination', () => {
       await Promise.resolve();
     });
     expect(loads).toEqual(['2026-12', '2026-12', '2026-11']);
+  });
+
+  it('preserves rendered report on same-period refetch failure and ignores stale out-of-order responses', async () => {
+    const buildReport = (balance: number) => ({
+      monthCount: 6,
+      finance: {
+        totalIncome: balance,
+        totalExpenses: 0,
+        balance,
+        savingsRatePercentage: balance > 0 ? 100 : 0,
+        expenseCategories: [],
+      },
+      highlights: {
+        averageMonthlyIncome: balance / 6,
+        averageMonthlyExpenses: 0,
+        highestExpenseCategory: null,
+        bestBalanceMonth: '2026-12',
+      },
+      debts: {
+        totalVolume: 0,
+        totalOwed: 0,
+        totalToReceive: 0,
+        openDebtsCount: 0,
+        paidDebtsCount: 0,
+      },
+    });
+
+    let resolveFirst!: (value: ReturnType<typeof buildReport>) => void;
+    let resolveSecond!: (value: ReturnType<typeof buildReport>) => void;
+    const firstPromise = new Promise<ReturnType<typeof buildReport>>(resolve => {
+      resolveFirst = resolve;
+    });
+    const secondPromise = new Promise<ReturnType<typeof buildReport>>(resolve => {
+      resolveSecond = resolve;
+    });
+
+    testState.getReportOverview
+      .mockResolvedValueOnce(buildReport(120))
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockReturnValueOnce(firstPromise)
+      .mockReturnValueOnce(secondPromise);
+
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <RefreshProvider>
+          <Reports />
+        </RefreshProvider>,
+      );
+      await Promise.resolve();
+    });
+
+    expect(testState.getReportOverview).toHaveBeenCalledTimes(1);
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 120,00');
+
+    // Failure for the same period keeps the already loaded report visible without showing an error card.
+    await emitAppState('background');
+    vi.advanceTimersByTime(500);
+    await emitAppState('active');
+
+    expect(testState.getReportOverview).toHaveBeenCalledTimes(2);
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 120,00');
+    expect(getAllText(root)).not.toContain('Não foi possível carregar o relatório');
+
+    // Start an older refetch, then supersede it with a newer refetch that resolves first.
+    await emitAppState('background');
+    vi.advanceTimersByTime(500);
+    await emitAppState('active');
+    expect(testState.getReportOverview).toHaveBeenCalledTimes(3);
+
+    await emitAppState('background');
+    vi.advanceTimersByTime(500);
+    await emitAppState('active');
+    expect(testState.getReportOverview).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      resolveSecond(buildReport(300));
+      await Promise.resolve();
+    });
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 300,00');
+
+    // Stale response resolving later must be discarded by the requestId guard.
+    await act(async () => {
+      resolveFirst(buildReport(50));
+      await Promise.resolve();
+    });
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 300,00');
   });
 });

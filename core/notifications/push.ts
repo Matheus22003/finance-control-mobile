@@ -112,6 +112,61 @@ export function mapNotificationResponseToRoute(
   };
 }
 
+const MAX_HANDLED_RESPONSE_IDS = 64;
+const handledResponseIds = new Set<string>();
+let handledResponseObjects = new WeakSet<object>();
+
+function rememberHandledResponseId(identifier: string): boolean {
+  if (handledResponseIds.has(identifier)) return false;
+  if (handledResponseIds.size >= MAX_HANDLED_RESPONSE_IDS) {
+    const oldest = handledResponseIds.values().next().value;
+    if (typeof oldest === 'string') handledResponseIds.delete(oldest);
+  }
+  handledResponseIds.add(identifier);
+  return true;
+}
+
+export function resetHandledNotificationResponsesForTests(): void {
+  handledResponseIds.clear();
+  handledResponseObjects = new WeakSet<object>();
+}
+
+async function clearLastNotificationResponseSafe(): Promise<void> {
+  try {
+    if (typeof Notifications.clearLastNotificationResponseAsync === 'function') {
+      await Notifications.clearLastNotificationResponseAsync();
+      return;
+    }
+  } catch {
+    // Fall through to synchronous API when async wrapper is unavailable or mocked out.
+  }
+  try {
+    if (typeof Notifications.clearLastNotificationResponse === 'function') {
+      Notifications.clearLastNotificationResponse();
+    }
+  } catch {
+    // Ignore unsupported runtime or test mock implementations.
+  }
+}
+
+async function getInitialNotificationResponseSafe(): Promise<NotificationResponseLike | null> {
+  try {
+    if (typeof Notifications.getLastNotificationResponseAsync === 'function') {
+      return await Notifications.getLastNotificationResponseAsync();
+    }
+  } catch {
+    // Fall through to synchronous API when async wrapper is unavailable or mocked out.
+  }
+  try {
+    if (typeof Notifications.getLastNotificationResponse === 'function') {
+      return Notifications.getLastNotificationResponse();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function initializePushNotifications(
   options: PushRegistrationOptions,
 ): Promise<PushRegistration | null> {
@@ -146,33 +201,53 @@ export async function initializePushNotifications(
   }
 
   let unregistered = false;
-  let lastHandledResponseId: string | null = null;
   const handleNotificationResponse = async (response: NotificationResponseLike) => {
     if (unregistered) return;
     const identifier = (response as { notification?: { request?: { identifier?: unknown } } })
       .notification?.request?.identifier;
-    if (typeof identifier === 'string') {
-      if (lastHandledResponseId === identifier) return;
-      lastHandledResponseId = identifier;
+    if (typeof identifier === 'string' && identifier.length > 0) {
+      if (!rememberHandledResponseId(identifier)) {
+        await clearLastNotificationResponseSafe();
+        return;
+      }
+    } else if (response && typeof response === 'object') {
+      if (handledResponseObjects.has(response)) {
+        await clearLastNotificationResponseSafe();
+        return;
+      }
+      handledResponseObjects.add(response);
     }
 
+    const clearPromise = clearLastNotificationResponseSafe();
     const target = mapNotificationResponseToRoute(response);
-    if (target) await options.onRoute(target);
-    await options.onHint?.(response);
+    if (target) {
+      try {
+        await options.onRoute(target);
+      } catch {
+        // Cold-start or transient router errors must not abort push registration or block refresh hints.
+      }
+    }
+    if (!unregistered) {
+      try {
+        await options.onHint?.(response);
+      } catch {
+        // Best-effort refresh hint.
+      }
+    }
+    await clearPromise;
   };
 
   const responseSubscription = Notifications.addNotificationResponseReceivedListener(response => {
     void handleNotificationResponse(response);
   });
   const receivedSubscription = Notifications.addNotificationReceivedListener(notification => {
-    void options.onHint?.(notification);
+    if (unregistered) return;
+    void Promise.resolve(options.onHint?.(notification)).catch(() => undefined);
   });
 
-  if (typeof Notifications.getLastNotificationResponseAsync === 'function') {
-    const initialResponse = await Notifications.getLastNotificationResponseAsync().catch(() => null);
-    if (initialResponse) {
-      await handleNotificationResponse(initialResponse);
-    }
+  const initialResponse = await getInitialNotificationResponseSafe();
+  if (initialResponse && !unregistered) {
+    await handleNotificationResponse(initialResponse);
   }
 
   return {
