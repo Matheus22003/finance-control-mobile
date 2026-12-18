@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -8,6 +8,7 @@ import { createDebt, getPeople, type Person } from '@/core/api/debts-api';
 import { getGroups, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatCents, isValidSplit, parseAmountToCents, remainingCents, type Share } from '@/core/finance/split';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const categories = ['FOOD', 'RENT', 'TRANSPORT', 'TRAVEL', 'LOAN', 'OTHER'];
@@ -25,22 +26,33 @@ export default function DebtCreate() {
   const [category, setCategory] = useState('FOOD');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     try {
       const [nextPeople, nextGroups] = await Promise.all([
         authorizedRequest(getPeople),
         authorizedRequest(getGroups),
       ]);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
       setPeople(nextPeople);
       setGroups(nextGroups);
     } catch {
+      if (!mounted.current || requestId !== loadRequestId.current) return;
       Alert.alert('Não foi possível carregar participantes', 'Tente novamente.');
     } finally {
-      setLoading(false);
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
   }, [authorizedRequest]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useScreenRefresh(load);
 
   const payer = useMemo(() => people.find(person => person.isCurrentUser), [people]);
   const totalCents = parseAmountToCents(totalInput);
