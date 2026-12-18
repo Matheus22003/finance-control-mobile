@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
@@ -10,6 +10,7 @@ import { getDashboard, type Dashboard } from '@/core/api/finance-api';
 import { sendMobilePushTest } from '@/core/api/mobile-device-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { isPushTestEnabled } from '@/core/notifications/push-test-availability';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
@@ -32,14 +33,30 @@ export default function Home() {
   const [loadError, setLoadError] = useState(false);
   const [sendingPush, setSendingPush] = useState(false);
   const pushTestEnabled = isPushTestEnabled(__DEV__);
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     setLoadError(false);
-    try { setDashboard(await authorizedRequest(getDashboard)); }
-    catch { setLoadError(true); }
-    finally { setLoading(false); }
+    try {
+      const nextDashboard = await authorizedRequest(getDashboard);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      setDashboard(nextDashboard);
+    } catch {
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      setLoadError(true);
+    } finally {
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+    }
   }, [authorizedRequest]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useScreenRefresh(load);
   const testPush = useCallback(async () => {
     if (!pushTestEnabled) return;
 

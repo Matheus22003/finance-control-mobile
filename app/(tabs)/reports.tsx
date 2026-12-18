@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, Share, StyleSheet, Text, View } from 'react-native';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
@@ -10,6 +10,7 @@ import { downloadReportCsv, getReportOverview, type ReportOverview } from '@/cor
 import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 import { formatReportOutcome } from '@/core/finance/report-summary';
+import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const WINDOW_MONTHS = 6;
@@ -26,19 +27,37 @@ export default function Reports() {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const rangeKey = `${from}:${to}`;
+  const mounted = useRef(true);
+  const loadRequestId = useRef(0);
+  const loadedRangeRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     setFailed(false);
     try {
-      setReport(await authorizedRequest(token => getReportOverview(token, from, to)));
+      const nextReport = await authorizedRequest(token => getReportOverview(token, from, to));
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      loadedRangeRef.current = rangeKey;
+      setReport(nextReport);
     } catch {
-      setReport(null);
-      setFailed(true);
+      if (!mounted.current || requestId !== loadRequestId.current) return;
+      if (loadedRangeRef.current !== rangeKey) {
+        loadedRangeRef.current = null;
+        setReport(null);
+        setFailed(true);
+      }
     } finally {
-      setLoading(false);
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest, from, to]);
-  useEffect(() => { void load(); }, [load]);
+  }, [authorizedRequest, from, rangeKey, to]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useScreenRefresh(load, rangeKey);
 
   const canMoveForward = to < localMonth();
   const openPlusPaid = Number(report?.debts.openDebtsCount ?? 0) + Number(report?.debts.paidDebtsCount ?? 0);
