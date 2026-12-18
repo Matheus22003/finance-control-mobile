@@ -6,7 +6,7 @@
 
 Aplicativo React Native e Expo para organizar finanças pessoais e despesas compartilhadas. Acompanhe receitas, planeje gastos, siga metas e registre quem deve a quem em uma interface nativa pensada para toque.
 
-Este repositório é o cliente mobile do Finance Control. As operações de negócio usam somente o **Backend for Frontend (BFF)** público por HTTPS em `/api/v1`. Android é o alvo inicial de distribuição; os identificadores e o código de plataforma iOS estão configurados, enquanto builds e validação em dispositivo precisam de evidências próprias.
+Este repositório é o cliente mobile do Finance Control. As operações de negócio usam somente o **Backend for Frontend (BFF)** público por HTTPS em `/api/v1`. Android é o alvo inicial de distribuição, com o APK interno `1.0.1` (`versionCode 6`) validado fisicamente em 18/12/2026 a custo zero; os identificadores e o código de plataforma iOS estão configurados, enquanto builds iOS assinadas, entrega APNs e publicação em loja seguem pendentes ou adiadas.
 
 ## Fluxos implementados
 
@@ -19,21 +19,21 @@ Os fluxos abaixo estão implementados no cliente e usam contratos reais do BFF:
 - **Despesas compartilhadas:** amigos, convites, grupos, cotas personalizadas e gestão de membros com controles de dono.
 - **Dívidas:** registro de pagamentos, confirmação/rejeição, sugestões de liquidação simplificada e registro de transferências. São registros de obrigações e pagamentos, não transferências bancárias iniciadas pelo app.
 
-Fontes: [clientes da API](core/api), [telas e rotas](app) e [autenticação](core/auth). A implementação dos fluxos, por si só, não comprova sua execução em todas as plataformas ou ambientes publicados.
+Fontes: [clientes da API](core/api), [telas e rotas](app), [autenticação](core/auth) e [revalidação de telas](core/refresh/refresh-context.tsx). A implementação dos fluxos, por si só, não comprova validação em todas as plataformas ou publicações futuras; o escopo de validação atual em dispositivo está detalhado abaixo.
 
 ## Arquitetura
 
 ```mermaid
 flowchart LR
-    Mobile[React Native / Expo Mobile] -->|HTTPS /api/v1| BFF[Public BFF]
+    Mobile[React Native / Expo Mobile] -->|HTTPS /api/v1| BFF[BFF público]
     Web[Angular Web] -->|HTTPS /api/v1| BFF
     BFF --> Finance[Finance Service]
     BFF --> Debt[Debt Service]
 ```
 
-O BFF define a fronteira da API pública e coordena os serviços de domínio. O mobile não chama Finance Service, Debt Service ou bancos diretamente. O diagrama descreve essa fronteira sem vinculá-la a um provedor de hospedagem de banco.
+O BFF define a fronteira da API pública e coordena os serviços de domínio. O mobile não chama Finance Service, Debt Service ou bancos diretamente. Na topologia produtiva atual a custo zero (verificada em 18/12/2026), o BFF e os serviços de domínio rodam no ZimaOS com três bancos PostgreSQL 17 locais, o Neon permanece intacto apenas como reserva e o cliente Angular Web está publicado na Vercel.
 
-Push é um mecanismo de entrega separado: o SDK Expo obtém um token push do dispositivo e o app o registra no BFF. Uma notificação é um aviso para reler os dados oficiais do BFF, não um registro financeiro nem uma prova de conclusão de uma operação.
+Os dados das telas são mantidos atualizados por revalidação REST e avisos de push, em vez de uma conexão SignalR persistente. O cliente mobile deliberadamente não mantém um cliente SignalR (ao contrário do Angular Web) para evitar conexões Long Polling abertas em segundo plano nos aparelhos. Em vez disso, [core/refresh/refresh-context.tsx](core/refresh/refresh-context.tsx) recarrega automaticamente o estado oficial do BFF nas telas autenticadas ao receber foco, ao retornar de segundo plano (`AppState`, com coalescência de `300 ms`) e quando uma notificação Expo Push chega ou é aberta. Notificações push servem apenas como aviso para reler o estado oficial do BFF, não como registro financeiro nem prova de conclusão de uma operação.
 
 ## Stack e decisões de design
 
@@ -52,20 +52,21 @@ As versões abaixo correspondem a [package.json](package.json) e [package-lock.j
 - **Expo e Router:** integrações nativas e navegação por arquivos reduzem a configuração de plataforma no código da aplicação. Módulos nativos, credenciais e builds ainda exigem configuração específica de cada plataforma.
 - **Uma API de negócio:** o BFF centraliza autenticação e coordenação dos serviços. O cliente depende da disponibilidade do BFF e da rede; não há promessa de edição financeira offline nem de fila persistente de sincronização.
 - **Sessão em armazenamento seguro:** somente a credencial de refresh persiste. O access token fica em memória, trocando uma chamada adicional de refresh por evitar sua persistência prolongada.
+- **Revalidação automática sem SignalR:** `RefreshProvider` e `useScreenRefresh` (PR #31) releem automaticamente o estado oficial do BFF no foco da tela, no retorno de segundo plano e em avisos de push. Omitir um cliente SignalR mantém o runtime mobile mais simples e evita o custo de Long Polling em segundo plano.
 - **Push como aviso:** a configuração opcional de notificações não bloqueia a abertura autenticada. As telas consultam o estado atual, sem tratar o conteúdo da notificação como fonte oficial.
 
-A [decisão original de arquitetura](docs/architecture/mobile-architecture.md) explica a direção inicial. Ela contém marcos históricos escritos no futuro; a implementação atual está descrita acima. O [brief de design](docs/design/stitch-prompt.md) é uma referência visual, com ideias que não constituem um inventário de funcionalidades entregues.
+A [decisão original de arquitetura](docs/architecture/mobile-architecture.md) explica a direção inicial e contém marcos históricos escritos no futuro; a implementação atual está descrita acima. O [brief de design](docs/design/stitch-prompt.md) é uma referência visual, com ideias que não constituem um inventário de funcionalidades entregues.
 
 ## Sessão e notificações
 
 - Login, refresh e logout usam `POST /api/v1/auth/mobile/login`, `/refresh` e `/logout`, respectivamente, sob o mesmo prefixo `/api/v1/auth/mobile`.
 - O access token fica em memória. O refresh token e um ID aleatório de instalação são guardados com `expo-secure-store`, usando armazenamento protegido pela plataforma. Tokens não são persistidos em armazenamento do navegador nem em AsyncStorage.
-- As respostas de refresh substituem a credencial armazenada. O logout tenta remover o dispositivo push e revogar a sessão remota, depois limpa a credencial local mesmo se a rede falhar. A limpeza local não comprova revogação remota enquanto estiver offline.
+- As respostas de refresh substituem a credencial armazenada, e renovações simultâneas no mesmo processo são deduplicadas. O logout tenta remover o dispositivo push e revogar a sessão remota, depois limpa a credencial local mesmo se a rede falhar. A limpeza local não comprova revogação remota enquanto estiver offline.
 - Em dispositivo físico, após a autenticação, o app verifica a permissão de notificações e a solicita quando permitido. A obtenção do token e o registro podem falhar sem impedir o uso normal do app.
 - O registro usa `POST /api/v1/notifications/mobile-devices`; a remoção usa `DELETE /api/v1/notifications/mobile-devices/{installationId}/{platform}`.
-- Uma notificação pode abrir uma rota interna e disparar uma releitura do BFF. A entrega push completa exige build nativa configurada, permissão, credenciais do provedor, backend e dispositivo físico.
+- Abrir uma notificação mapeia rotas canônicas do BFF (incluindo a normalização de `/dashboard`, `/finance`, `/social` e `/people` para rotas do Expo Router) e dispara um aviso de revalidação no BFF via [core/notifications/push-registration.tsx](core/notifications/push-registration.tsx) e [core/refresh/refresh-context.tsx](core/refresh/refresh-context.tsx). Identificadores de respostas já tratadas são deduplicados em memória e limpos com `clearLastNotificationResponseAsync` para que logout/login ou novo registro no mesmo processo não repitam rotas antigas de notificação. A entrega push completa exige build nativa configurada, permissão, credenciais do provedor, backend e dispositivo físico.
 
-Fontes: [provedor de sessão](core/auth/auth-context.tsx), [persistência segura](core/auth/secure-session.ts), [inicialização push](core/notifications/push.ts), [API de dispositivos](core/api/mobile-device-api.ts).
+Fontes: [provedor de sessão](core/auth/auth-context.tsx), [persistência segura](core/auth/secure-session.ts), [revalidação de telas](core/refresh/refresh-context.tsx), [inicialização push](core/notifications/push.ts), [registro push](core/notifications/push-registration.tsx), [API de dispositivos](core/api/mobile-device-api.ts).
 
 ## Executar localmente
 
@@ -114,7 +115,7 @@ npx expo export --platform android --output-dir dist
 ```
 
 - **Tipos:** `tsc --noEmit`, incluindo os arquivos de teste.
-- **Testes unitários:** Vitest em `core/**/*.test.ts`, incluindo comportamento de API/sessão, parsing, validação, relatórios e rotas de notificação. Respostas simuladas não comprovam integração real.
+- **Testes unitários:** Vitest em `core/**/*.test.ts` e `core/**/*.test.tsx`, cobrindo comportamento de API/sessão, parsing, validação, relatórios, revalidação automática de telas, registro push e rotas de notificação. Respostas simuladas não comprovam integração real.
 - **Export Android:** o Metro gera o bundle JavaScript/assets em `dist`. Não produz APK/AAB nem instala a aplicação.
 
 A [Mobile CI](.github/workflows/ci.yml) executa essas etapas em pushes e pull requests destinados a `main` e `develop`, além de permitir execução manual. O workflow não contém build EAS, envio para loja ou deploy. O badge descreve a branch selecionada, não o estado de uma build instalada específica.
@@ -123,18 +124,18 @@ A [Mobile CI](.github/workflows/ci.yml) executa essas etapas em pushes e pull re
 
 [app.json](app.json) declara a versão `1.0.1`, pacote Android e identificador iOS `com.matheus22003.financecontrol` e projeto EAS `@dijounas/finance-control-mobile`.
 
-| Artefato ou ambiente       | O que comprova                                   | O que ainda precisa de validação                                  |
-| -------------------------- | ------------------------------------------------ | ----------------------------------------------------------------- |
-| Export Android na CI       | JavaScript e assets podem ser empacotados        | Compilação nativa, instalação e interação em dispositivo          |
-| Cliente de desenvolvimento | Pode carregar um bundle compatível do Metro      | Abertura standalone sem Metro e comportamento de release          |
-| Perfil EAS `preview`       | Configuração para distribuir APK Android interno | Build concluída, instalação e smoke autenticado desse artefato    |
-| Perfil EAS `production`    | Configuração para loja; formato Android é AAB    | Assinatura, requisitos de loja, revisão e publicação              |
-| Configuração iOS           | Identificador e código de plataforma existem     | Build iOS assinada, smoke em dispositivo/simulador e entrega APNs |
-| Implementação push         | Código de permissão, registro e navegação existe | Entrega real pelo caminho completo provedor/BFF/dispositivo       |
+| Artefato ou ambiente                       | Escopo validado ou estabelecido                                                                                                                                                                                                   | Escopo pendente ou adiado                                                                                                  |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Export Android na CI                       | JavaScript e assets podem ser empacotados em `dist`                                                                                                                                                                               | Compilação nativa, instalação e interação em dispositivo (validados separadamente no APK Android interno)                  |
+| Cliente de desenvolvimento                 | Carrega um bundle JavaScript compatível do Metro no desenvolvimento local                                                                                                                                                         | Abertura standalone sem Metro e comportamento de empacotamento release                                                     |
+| Perfil EAS `preview` (APK Android interno) | APK Android interno `1.0.1` (`versionCode 6`, compilado da `main` / PR #31) a custo zero validado fisicamente em 18/12/2026: fluxos autenticados, atualização automática de telas, limpeza com baseline limpa e rotação forçada de token expirado no mesmo processo | Revalidação em releases futuras, matriz mais ampla de aparelhos Android e distribuição pública em loja                     |
+| Perfil EAS `production`                    | Configuração para distribuição em loja; formato Android é AAB (`app-bundle`)                                                                                                                                                      | Assinatura de produção em loja, requisitos da Google Play, revisão e publicação (adiadas)                                  |
+| Configuração iOS                           | Identificador de pacote e código de plataforma iOS existem                                                                                                                                                                        | Build iOS assinada, validação em dispositivo/simulador e entrega APNs (pendentes)                                          |
+| Implementação push (Expo Push)             | Permissão, registro de dispositivo, navegação e proteção contra replay implementados; entrega real Android via BFF e Expo Push validada fisicamente em 18/12/2026 no APK `1.0.1` (`versionCode 6`) para `/finance` e `/debts` sem replay após sair e entrar no mesmo processo (P2) e após rotação de token | Entrega física iOS/APNs e revalidação após futuras mudanças no backend ou no provedor push                                 |
 
 Os perfis estão em [eas.json](eas.json), com versão do app gerida remotamente e incremento automático dos números de build. A EAS CLI deve cumprir o requisito configurado `>= 27.7.2`; builds em nuvem exigem conta e assinatura apropriadas. Confira cotas e custos do serviço antes de iniciar uma build em nuvem.
 
-A distribuição é privada; a publicação na Google Play está adiada. Não se afirma aqui um download mobile público nem uma release em loja. Export de bundle, build de APK, smoke em dispositivo e entrega push completa são resultados separados. Registre artefato/versão e ambiente ao validá-los; iOS e Android exigem validações próprias.
+A distribuição permanece privada a custo zero; a publicação na Google Play está adiada e não se afirma aqui um download mobile público nem uma release em loja. Export de bundle, build de APK, validação em dispositivo físico e entrega push completa continuam sendo verificações separadas: a evidência física atual cobre o APK Android interno `1.0.1` (`versionCode 6`), enquanto iOS/APNs e distribuição em loja seguem pendentes ou adiados.
 
 ## Repositórios Finance Control
 
