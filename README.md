@@ -1,8 +1,8 @@
 # Finance Control Mobile
 
-[![Mobile CI](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml)
-
 **English** | [Português (Brasil)](README.pt-BR.md)
+
+[![Mobile CI](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml)
 
 A React Native and Expo app for managing personal finances and shared expenses. Track income, plan spending, follow goals and record who owes whom through a native interface built for touch.
 
@@ -20,6 +20,17 @@ The following flows are implemented in the client and call real BFF contracts:
 - **Debt tracking:** payment records, confirmation/rejection, simplified settlement suggestions and transfer recording. These are records of obligations and payments, not bank transfers initiated by the app.
 
 Sources: [API clients](core/api), [screens and routes](app), [authentication](core/auth), and [screen revalidation](core/refresh/refresh-context.tsx). Implemented flows do not by themselves establish validation on every platform or future deployment; the current device validation scope is detailed below.
+
+## Screenshots
+
+Real Android captures taken on a physical Galaxy M30 running the Portuguese mobile UI with fictional demonstration data and no personal or production information.
+
+<p>
+  <img src="docs/screenshots/login.png" alt="Login screen with empty credentials form" width="210" />
+  <img src="docs/screenshots/dashboard.png" alt="Dashboard screen showing available balance and quick actions" width="210" />
+  <img src="docs/screenshots/finance.png" alt="Planning screen with monthly expenses summary and transactions" width="210" />
+  <img src="docs/screenshots/debts.png" alt="Debts screen with owed and receivable balances and open debts" width="210" />
+</p>
 
 ## Architecture
 
