@@ -1,8 +1,8 @@
 # Finance Control Mobile
 
-[![Mobile CI](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml)
-
 [English](README.md) | **Português (Brasil)**
+
+[![Mobile CI](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-mobile/actions/workflows/ci.yml)
 
 Aplicativo React Native e Expo para organizar finanças pessoais e despesas compartilhadas. Acompanhe receitas, planeje gastos, siga metas e registre quem deve a quem em uma interface nativa pensada para toque.
 
@@ -20,6 +20,17 @@ Os fluxos abaixo estão implementados no cliente e usam contratos reais do BFF:
 - **Dívidas:** registro de pagamentos, confirmação/rejeição, sugestões de liquidação simplificada e registro de transferências. São registros de obrigações e pagamentos, não transferências bancárias iniciadas pelo app.
 
 Fontes: [clientes da API](core/api), [telas e rotas](app), [autenticação](core/auth) e [revalidação de telas](core/refresh/refresh-context.tsx). A implementação dos fluxos, por si só, não comprova validação em todas as plataformas ou publicações futuras; o escopo de validação atual em dispositivo está detalhado abaixo.
+
+## Capturas de tela
+
+Capturas reais feitas em um Galaxy M30 físico com a interface mobile em português usando dados fictícios de demonstração, sem informações pessoais ou de produção.
+
+<p>
+  <img src="docs/screenshots/login.png" alt="Tela de login com formulário de credenciais vazio" width="210" />
+  <img src="docs/screenshots/dashboard.png" alt="Tela inicial mostrando saldo disponível e ações rápidas" width="210" />
+  <img src="docs/screenshots/finance.png" alt="Tela de planejamento com resumo de despesas e lançamentos do mês" width="210" />
+  <img src="docs/screenshots/debts.png" alt="Tela de dívidas com valores a pagar, a receber e dívidas em aberto" width="210" />
+</p>
 
 ## Arquitetura
 
