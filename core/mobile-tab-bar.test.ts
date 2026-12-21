@@ -27,6 +27,7 @@ type TabButtonProps = {
   onPress?: () => void;
   accessibilityState?: { selected: boolean };
   children?: React.ReactNode;
+  style?: { minHeight: number; gap: number } | [{ top: number; height: number }, object];
 };
 
 function createTabBarProps(defaultPrevented = false) {
@@ -68,6 +69,21 @@ function findTabButton(tabBar: ReturnType<typeof MobileTabBar>, label: string) {
 }
 
 describe('MobileTabBar', () => {
+  it.each([0, 16, 24, 48, 56])('reserves the reported bottom inset (%i dp) exactly once', bottom => {
+    const { props } = createTabBarProps();
+    const tabBar = MobileTabBar({ ...props, insets: { ...props.insets, bottom } });
+    const [, layout] = tabBar.props.style;
+    expect(layout).toMatchObject({ height: 103 + bottom, paddingBottom: 10 + bottom });
+
+    const create = findTabButton(tabBar, 'Adicionar lançamento');
+    expect(create.props.style).toEqual([expect.objectContaining({ top: 0, height: 54 }), expect.anything()]);
+
+    const tab = findTabButton(tabBar, 'Finanças');
+    const [, label] = Children.toArray(tab.props.children);
+    expect(isValidElement<{ allowFontScaling?: boolean }>(label) && label.props.allowFontScaling).not.toBe(false);
+    expect(tab.props.style).toMatchObject({ minHeight: 48, gap: 2 });
+  });
+
   it('emits tabPress and navigates using the SDK route key', () => {
     const { props, emit, navigateToTab } = createTabBarProps();
     const financesButton = findTabButton(MobileTabBar(props), 'Finanças');
