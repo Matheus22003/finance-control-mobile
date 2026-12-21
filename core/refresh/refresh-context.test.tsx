@@ -44,6 +44,7 @@ vi.mock('react-native', async () => {
     Share: { share: vi.fn() },
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
+    TextInput: host('TextInput'),
     View: host('View'),
   };
 });
@@ -82,7 +83,7 @@ vi.mock('@/components/Brand', () => ({ Brand: () => null }));
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');
   return {
-    Screen: ({ children }: { children?: ReactNode }) => React.createElement('Screen', null, children),
+    Screen: ({ children, ...props }: { children?: ReactNode }) => React.createElement('Screen', props, children),
   };
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
@@ -156,6 +157,7 @@ describe('screen refresh coordination', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-18T06:00:00Z'));
     testState.accessToken = 'token-1';
+    testState.user = { id: 'u1', displayName: 'QA2 Teste', email: 'qa2@example.invalid' };
     testState.isRestoring = false;
     testState.appState = 'active';
     testState.focused = true;
@@ -173,6 +175,7 @@ describe('screen refresh coordination', () => {
         root.unmount();
       });
     }
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -300,6 +303,120 @@ describe('screen refresh coordination', () => {
     expect(testState.getDashboard).toHaveBeenCalledTimes(2);
   });
 
+  it('places the enabled send action alongside the input and handles the first tap', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: 0, totalIncome: 0, totalExpenses: 0 });
+    const fetch = vi.fn(async () => Response.json({ answer: 'Resposta fictícia', suggestedQuestions: [] }));
+    vi.stubGlobal('fetch', fetch);
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+
+    const screen = root.container.queryAll(node => node.type === 'Screen')[0];
+    expect(screen.props.keyboardShouldPersistTaps).toBe('always');
+    const field = root.container.queryAll(node => node.type === 'TextInput')[0];
+    await act(async () => { field.props.onChangeText('  Saldo fictício  '); });
+    const row = field.parent!;
+    expect(row.props.style.flexDirection).toBe('row');
+    const button = row.queryAll(node => node.props.accessibilityLabel === 'Perguntar')[0];
+    expect(button.props.disabled).toBe(false);
+    await act(async () => { button.props.onPress(); });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/ai\/ask$/), expect.objectContaining({
+      body: '{"question":"Saldo fictício"}',
+    }));
+    expect(getAllText(root)).toContain('Resposta fictícia');
+  });
+
+  it('removes the old balance before fetching the new account and ignores a late response', async () => {
+    let finishA!: (balance: { balance: number; totalIncome: number; totalExpenses: number }) => void;
+    let finishB!: typeof finishA;
+    testState.getDashboard
+      .mockResolvedValueOnce({ balance: 123, totalIncome: 123, totalExpenses: 0 })
+      .mockReturnValueOnce(new Promise(resolve => { finishA = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishB = resolve; }));
+
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    const renderHome = async () => {
+      await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+    };
+
+    await renderHome();
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 123,00');
+    await setFocused(false);
+    await setFocused(true);
+    expect(testState.getDashboard.mock.calls).toEqual([['token-1'], ['token-1']]);
+
+    testState.user = { id: 'u2', displayName: 'Conta B', email: 'b@example.invalid' };
+    testState.accessToken = 'token-b';
+    await renderHome();
+    expect(normalizeSpaces(getAllText(root))).not.toContain('R$ 123,00');
+    expect(testState.getDashboard).toHaveBeenNthCalledWith(3, 'token-b');
+
+    await act(async () => { finishB({ balance: 456, totalIncome: 456, totalExpenses: 0 }); });
+    await act(async () => { finishA({ balance: 789, totalIncome: 789, totalExpenses: 0 }); });
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 456,00');
+    expect(normalizeSpaces(getAllText(root))).not.toContain('R$ 789,00');
+  });
+  it('clears AI conversation on account switch and discards an outstanding response', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: 0, totalIncome: 0, totalExpenses: 0 });
+    let finishAnalysis!: (response: Response) => void;
+    const pendingAnalysis = new Promise<Response>(resolve => { finishAnalysis = resolve; });
+    const fetch = vi.fn(async (url: string, _options: RequestInit) => {
+      if (url.endsWith('/ai/ask')) {
+        return Response.json({ answer: 'Resposta fictícia da conta A', suggestedQuestions: ['Sugestão da conta A'] });
+      }
+      if (url.endsWith('/ai/analyze') && fetch.mock.calls.length === 2) {
+        return Response.json({
+          provider: 'mock', referenceMonth: '2026-11', overview: 'Resumo fictício',
+          financeInsights: [{ severity: 'POSITIVE', title: 'Finanças fictícias', description: 'Saldo de exemplo' }],
+          debtInsights: [{ severity: 'WARNING', title: 'Dívida fictícia', description: 'Vencimento de exemplo' }],
+          recommendations: ['Revisar orçamento'],
+        });
+      }
+      return pendingAnalysis;
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    const renderHome = async () => {
+      await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+    };
+    const press = async (label: string) => {
+      const button = root.container.queryAll(instance => instance.props.accessibilityLabel === label)[0];
+      expect(button).toBeDefined();
+      await act(async () => { button.props.onPress(); });
+    };
+
+    await renderHome();
+    expect(fetch).not.toHaveBeenCalled();
+    await press('Quem ainda me deve dinheiro?');
+    expect(getAllText(root)).toContain('Resposta fictícia da conta A');
+    expect(getAllText(root)).toContain('Sugestão da conta A');
+    await press('Mês anterior');
+    await press('Gerar análise');
+    expect(getAllText(root)).toContain('Resumo fictício');
+    expect(getAllText(root)).toContain('Dívida fictícia');
+    expect(getAllText(root)).toContain('Revisar orçamento');
+    expect(fetch.mock.calls[1][1].body).toBe('{"month":"2026-11"}');
+
+    await press('Atualizar análise');
+    testState.user = { id: 'u2', displayName: 'Conta B', email: 'b@example.invalid' };
+    testState.accessToken = 'token-account-b';
+    await renderHome();
+    expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
+    await act(async () => {
+      finishAnalysis(Response.json({
+        provider: 'mock', referenceMonth: '2026-11', overview: 'Análise antiga da conta A',
+        financeInsights: [], debtInsights: [], recommendations: [],
+      }));
+    });
+    expect(getAllText(root)).not.toContain('conta A');
+    expect(getAllText(root)).toContain('Quem ainda me deve dinheiro?');
+    expect(getAllText(root)).not.toContain('Resumo fictício');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it('reloads when reloadKey changes while focused and coalesces rapid AppState foreground events', async () => {
     const loads: string[] = [];
 
