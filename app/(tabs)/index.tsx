@@ -3,6 +3,7 @@ import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, 
 import { router } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
 
+import { IntelligentAnalysis } from '@/components/IntelligentAnalysis';
 import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
@@ -75,7 +76,7 @@ export default function Home() {
     }
   }, [authorizedRequest, pushTestEnabled]);
 
-  return <Screen refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
+  return <Screen avoidKeyboard keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <View style={styles.header}>
       <Brand />
       <Pressable
@@ -95,6 +96,7 @@ export default function Home() {
       <Action label="Adicionar" symbol={actionSymbols.add} onPress={() => router.push('/create')} colors={colors} />
       <Action label="Finanças" symbol={actionSymbols.finances} onPress={() => router.push('/finances')} colors={colors} />
     </View>
+    {user ? <IntelligentAnalysis key={user.id} /> : null}
     {pushTestEnabled ? (
       <Pressable disabled={sendingPush} onPress={() => void testPush()} style={[styles.pushTest, { borderColor: colors.border }]}>
         <Text style={{ color: colors.primary, fontFamily: 'Inter_700Bold' }}>

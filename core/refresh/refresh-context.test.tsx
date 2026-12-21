@@ -44,6 +44,7 @@ vi.mock('react-native', async () => {
     Share: { share: vi.fn() },
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
+    TextInput: host('TextInput'),
     View: host('View'),
   };
 });
@@ -156,6 +157,7 @@ describe('screen refresh coordination', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-18T06:00:00Z'));
     testState.accessToken = 'token-1';
+    testState.user = { id: 'u1', displayName: 'QA2 Teste', email: 'qa2@example.invalid' };
     testState.isRestoring = false;
     testState.appState = 'active';
     testState.focused = true;
@@ -173,6 +175,7 @@ describe('screen refresh coordination', () => {
         root.unmount();
       });
     }
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -300,6 +303,65 @@ describe('screen refresh coordination', () => {
     expect(testState.getDashboard).toHaveBeenCalledTimes(2);
   });
 
+  it('clears AI conversation on account switch and discards an outstanding response', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: 0, totalIncome: 0, totalExpenses: 0 });
+    let finishAnalysis!: (response: Response) => void;
+    const pendingAnalysis = new Promise<Response>(resolve => { finishAnalysis = resolve; });
+    const fetch = vi.fn(async (url: string, _options: RequestInit) => {
+      if (url.endsWith('/ai/ask')) {
+        return Response.json({ answer: 'Resposta fictícia da conta A', suggestedQuestions: ['Sugestão da conta A'] });
+      }
+      if (url.endsWith('/ai/analyze') && fetch.mock.calls.length === 2) {
+        return Response.json({
+          provider: 'mock', referenceMonth: '2026-11', overview: 'Resumo fictício',
+          financeInsights: [{ severity: 'POSITIVE', title: 'Finanças fictícias', description: 'Saldo de exemplo' }],
+          debtInsights: [{ severity: 'WARNING', title: 'Dívida fictícia', description: 'Vencimento de exemplo' }],
+          recommendations: ['Revisar orçamento'],
+        });
+      }
+      return pendingAnalysis;
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    const renderHome = async () => {
+      await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+    };
+    const press = async (label: string) => {
+      const button = root.container.queryAll(instance => instance.props.accessibilityLabel === label)[0];
+      expect(button).toBeDefined();
+      await act(async () => { button.props.onPress(); });
+    };
+
+    await renderHome();
+    expect(fetch).not.toHaveBeenCalled();
+    await press('Quem ainda me deve dinheiro?');
+    expect(getAllText(root)).toContain('Resposta fictícia da conta A');
+    expect(getAllText(root)).toContain('Sugestão da conta A');
+    await press('Mês anterior');
+    await press('Gerar análise');
+    expect(getAllText(root)).toContain('Resumo fictício');
+    expect(getAllText(root)).toContain('Dívida fictícia');
+    expect(getAllText(root)).toContain('Revisar orçamento');
+    expect(fetch.mock.calls[1][1].body).toBe('{"month":"2026-11"}');
+
+    await press('Atualizar análise');
+    testState.user = { id: 'u2', displayName: 'Conta B', email: 'b@example.invalid' };
+    testState.accessToken = 'token-account-b';
+    await renderHome();
+    expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
+    await act(async () => {
+      finishAnalysis(Response.json({
+        provider: 'mock', referenceMonth: '2026-11', overview: 'Análise antiga da conta A',
+        financeInsights: [], debtInsights: [], recommendations: [],
+      }));
+    });
+    expect(getAllText(root)).not.toContain('conta A');
+    expect(getAllText(root)).toContain('Quem ainda me deve dinheiro?');
+    expect(getAllText(root)).not.toContain('Resumo fictício');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it('reloads when reloadKey changes while focused and coalesces rapid AppState foreground events', async () => {
     const loads: string[] = [];
 

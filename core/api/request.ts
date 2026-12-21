@@ -13,7 +13,7 @@ export class ApiError extends Error {
 
 export async function request<T>(
   path: string,
-  options: RequestInit = {},
+  { timeoutMs = REQUEST_TIMEOUT_MS, ...options }: RequestInit & { timeoutMs?: number } = {},
   accessToken?: string | null,
 ): Promise<T> {
   const headers = new Headers(options.headers);
@@ -23,9 +23,10 @@ export async function request<T>(
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   const callerSignal = options.signal;
   const abortFromCaller = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
   callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
 
   try {
