@@ -7,6 +7,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 
 const labels: Record<string, string> = { index: 'Início', finances: 'Finanças', reports: 'Relatórios', debts: 'Dívidas', friends: 'Amigos' };
 const iconSize = 20;
+const createOverhang = 25;
 const icons: Record<string, SymbolViewProps['name']> = {
   index: { ios: 'house', android: 'home', web: 'home' },
   finances: { ios: 'wallet.bifold', android: 'account_balance_wallet', web: 'account_balance_wallet' },
@@ -18,7 +19,8 @@ const icons: Record<string, SymbolViewProps['name']> = {
 export function MobileTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabBarProps) {
   const c = palette[useColorScheme() ?? 'light'];
   return (
-    <View style={[styles.bar, { backgroundColor: c.surface, borderTopColor: c.border }]}>
+    <View style={[styles.bar, { backgroundColor: c.canvas }]}>
+      <View pointerEvents="none" style={[styles.barSurface, { backgroundColor: c.surface, borderTopColor: c.border }]} />
       {state.routes.map((route, index) => {
         const focused = state.index === index;
         const options = descriptors[route.key].options;
@@ -66,10 +68,11 @@ export function MobileTabBar({ state, descriptors, emitter, navigateToTab }: Bot
   );
 }
 const styles = StyleSheet.create({
-  bar: { height: 78, borderTopWidth: 1, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-around', paddingHorizontal: 3, paddingBottom: 10, position: 'relative' },
+  bar: { height: 78 + createOverhang, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-around', paddingHorizontal: 3, paddingBottom: 10, position: 'relative' },
+  barSurface: { position: 'absolute', top: createOverhang, bottom: 0, left: 0, right: 0, borderTopWidth: 1 },
   item: { flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 2 },
   label: { fontFamily: 'Inter_700Bold', fontSize: 10 },
-  create: { position: 'absolute', left: '50%', top: -25, marginLeft: -27, height: 54, width: 54, borderRadius: 27, borderWidth: 5, alignItems: 'center', justifyContent: 'center', elevation: 3 },
+  create: { position: 'absolute', left: '50%', top: 0, marginLeft: -27, height: 54, width: 54, borderRadius: 27, borderWidth: 5, alignItems: 'center', justifyContent: 'center', elevation: 3 },
   plusMark: { position: 'relative', width: iconSize, height: iconSize },
   plusVertical: { position: 'absolute', top: 0, left: 8.5, width: 3, height: iconSize, borderRadius: 2, backgroundColor: '#fff' },
   plusHorizontal: { position: 'absolute', top: 8.5, left: 0, width: iconSize, height: 3, borderRadius: 2, backgroundColor: '#fff' },
