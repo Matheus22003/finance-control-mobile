@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
@@ -27,6 +27,11 @@ const actionSymbols = {
 } satisfies Record<'add' | 'finances' | 'signOut', SymbolViewProps['name']>;
 
 export default function Home() {
+  const { user } = useAuth();
+  return user ? <AccountHome key={user.id} /> : null;
+}
+
+function AccountHome() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest, user, signOut } = useAuth();
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
@@ -51,7 +56,7 @@ export default function Home() {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
   }, [authorizedRequest]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
@@ -76,7 +81,7 @@ export default function Home() {
     }
   }, [authorizedRequest, pushTestEnabled]);
 
-  return <Screen avoidKeyboard keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
+  return <Screen avoidKeyboard keyboardShouldPersistTaps="always" refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <View style={styles.header}>
       <Brand />
       <Pressable
@@ -96,7 +101,7 @@ export default function Home() {
       <Action label="Adicionar" symbol={actionSymbols.add} onPress={() => router.push('/create')} colors={colors} />
       <Action label="Finanças" symbol={actionSymbols.finances} onPress={() => router.push('/finances')} colors={colors} />
     </View>
-    {user ? <IntelligentAnalysis key={user.id} /> : null}
+    <IntelligentAnalysis />
     {pushTestEnabled ? (
       <Pressable disabled={sendingPush} onPress={() => void testPush()} style={[styles.pushTest, { borderColor: colors.border }]}>
         <Text style={{ color: colors.primary, fontFamily: 'Inter_700Bold' }}>

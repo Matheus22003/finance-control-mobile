@@ -157,15 +157,18 @@ export function IntelligentAnalysis() {
             <Action key={index} label={suggestion} colors={colors} disabled={asking} onPress={() => void ask(suggestion)} />
           ))}
         </View>
-        <TextInput
-          accessibilityLabel="Pergunta sobre suas finanças"
-          multiline editable={!asking} maxLength={QUESTION_MAX_LENGTH}
-          value={question} onChangeText={setQuestion}
-          placeholder="Ex.: quem ainda me deve pela comida?" placeholderTextColor={colors.textMuted}
-          style={[body, styles.input, { borderColor: colors.borderStrong }]}
-        />
-        <Action label={asking ? 'Respondendo…' : 'Perguntar'} colors={colors}
-          disabled={asking || !isValidAiQuestion(question)} onPress={() => void ask(question)} />
+        <View style={styles.composer}>
+          <TextInput
+            accessibilityLabel="Pergunta sobre suas finanças"
+            editable={!asking} maxLength={QUESTION_MAX_LENGTH}
+            value={question} onChangeText={setQuestion}
+            returnKeyType="send" submitBehavior="submit" onSubmitEditing={() => void ask(question)}
+            placeholder="Digite sua pergunta" placeholderTextColor={colors.textMuted}
+            style={[body, styles.input, { borderColor: colors.borderStrong }]}
+          />
+          <Action label="Perguntar" colors={colors}
+            disabled={asking || !isValidAiQuestion(question)} onPress={() => void ask(question)} />
+        </View>
       </View>
     </View>
   );
@@ -199,5 +202,6 @@ const styles = StyleSheet.create({
   questions: { borderTopWidth: 1, paddingTop: 14, gap: 10 },
   turn: { padding: 12, borderRadius: radius.control, gap: 4 },
   suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  input: { borderWidth: 1, borderRadius: radius.control, minHeight: 48, padding: 12 },
+  composer: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
+  input: { flex: 1, minWidth: 0, borderWidth: 1, borderRadius: radius.control, minHeight: 48, padding: 12 },
 });

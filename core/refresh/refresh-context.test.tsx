@@ -83,7 +83,7 @@ vi.mock('@/components/Brand', () => ({ Brand: () => null }));
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');
   return {
-    Screen: ({ children }: { children?: ReactNode }) => React.createElement('Screen', null, children),
+    Screen: ({ children, ...props }: { children?: ReactNode }) => React.createElement('Screen', props, children),
   };
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
@@ -303,6 +303,61 @@ describe('screen refresh coordination', () => {
     expect(testState.getDashboard).toHaveBeenCalledTimes(2);
   });
 
+  it('places the enabled send action alongside the input and handles the first tap', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: 0, totalIncome: 0, totalExpenses: 0 });
+    const fetch = vi.fn(async () => Response.json({ answer: 'Resposta fictícia', suggestedQuestions: [] }));
+    vi.stubGlobal('fetch', fetch);
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+
+    const screen = root.container.queryAll(node => node.type === 'Screen')[0];
+    expect(screen.props.keyboardShouldPersistTaps).toBe('always');
+    const field = root.container.queryAll(node => node.type === 'TextInput')[0];
+    await act(async () => { field.props.onChangeText('  Saldo fictício  '); });
+    const row = field.parent!;
+    expect(row.props.style.flexDirection).toBe('row');
+    const button = row.queryAll(node => node.props.accessibilityLabel === 'Perguntar')[0];
+    expect(button.props.disabled).toBe(false);
+    await act(async () => { button.props.onPress(); });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/ai\/ask$/), expect.objectContaining({
+      body: '{"question":"Saldo fictício"}',
+    }));
+    expect(getAllText(root)).toContain('Resposta fictícia');
+  });
+
+  it('removes the old balance before fetching the new account and ignores a late response', async () => {
+    let finishA!: (balance: { balance: number; totalIncome: number; totalExpenses: number }) => void;
+    let finishB!: typeof finishA;
+    testState.getDashboard
+      .mockResolvedValueOnce({ balance: 123, totalIncome: 123, totalExpenses: 0 })
+      .mockReturnValueOnce(new Promise(resolve => { finishA = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishB = resolve; }));
+
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    const renderHome = async () => {
+      await act(async () => { root.render(<RefreshProvider><Home /></RefreshProvider>); });
+    };
+
+    await renderHome();
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 123,00');
+    await setFocused(false);
+    await setFocused(true);
+    expect(testState.getDashboard.mock.calls).toEqual([['token-1'], ['token-1']]);
+
+    testState.user = { id: 'u2', displayName: 'Conta B', email: 'b@example.invalid' };
+    testState.accessToken = 'token-b';
+    await renderHome();
+    expect(normalizeSpaces(getAllText(root))).not.toContain('R$ 123,00');
+    expect(testState.getDashboard).toHaveBeenNthCalledWith(3, 'token-b');
+
+    await act(async () => { finishB({ balance: 456, totalIncome: 456, totalExpenses: 0 }); });
+    await act(async () => { finishA({ balance: 789, totalIncome: 789, totalExpenses: 0 }); });
+    expect(normalizeSpaces(getAllText(root))).toContain('R$ 456,00');
+    expect(normalizeSpaces(getAllText(root))).not.toContain('R$ 789,00');
+  });
   it('clears AI conversation on account switch and discards an outstanding response', async () => {
     testState.getDashboard.mockResolvedValue({ balance: 0, totalIncome: 0, totalExpenses: 0 });
     let finishAnalysis!: (response: Response) => void;
