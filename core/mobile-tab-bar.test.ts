@@ -1,4 +1,5 @@
 import { Children, isValidElement } from 'react';
+import { router } from 'expo-router';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { BottomTabBarProps } from 'expo-router/js-tabs';
@@ -7,6 +8,8 @@ import { MobileTabBar } from '../components/MobileTabBar';
 vi.mock('expo-router', () => ({
   router: { push: vi.fn() },
 }));
+
+vi.mock('expo-symbols', () => ({ SymbolView: 'SymbolView' }));
 
 vi.mock('react-native', () => ({
   Pressable: 'Pressable',
@@ -22,6 +25,8 @@ vi.mock('@/components/useColorScheme', () => ({
 type TabButtonProps = {
   accessibilityLabel?: string;
   onPress?: () => void;
+  accessibilityState?: { selected: boolean };
+  children?: React.ReactNode;
 };
 
 function createTabBarProps(defaultPrevented = false) {
@@ -77,6 +82,19 @@ describe('MobileTabBar', () => {
     expect(navigateToTab).toHaveBeenCalledWith('finances-key');
   });
 
+  it('uses equally sized decorative icons and preserves the add action', () => {
+    const { props, navigateToTab } = createTabBarProps();
+    const tabBar = MobileTabBar(props);
+    for (const label of ['Início', 'Finanças']) {
+      const tab = findTabButton(tabBar, label);
+      const [icon] = Children.toArray(tab.props.children);
+      expect(isValidElement(icon) && icon.props).toMatchObject({ size: 20, accessible: false });
+    }
+    expect(findTabButton(tabBar, 'Início').props.accessibilityState).toEqual({ selected: true });
+    findTabButton(tabBar, 'Adicionar lançamento').props.onPress?.();
+    expect(router.push).toHaveBeenCalledWith('/create');
+    expect(navigateToTab).not.toHaveBeenCalled();
+  });
   it('does not navigate when the tabPress event is prevented', () => {
     const { props, emit, navigateToTab } = createTabBarProps(true);
     const financesButton = findTabButton(MobileTabBar(props), 'Finanças');
