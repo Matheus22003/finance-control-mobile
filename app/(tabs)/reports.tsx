@@ -145,9 +145,9 @@ export default function Reports() {
           </View>
 
           <View style={[s.hero, { backgroundColor: colors.primary }]}>
-            <Text style={s.heroLabel}>Saldo do período</Text>
-            <Text style={s.heroValue}>{money(report.finance.balance)}</Text>
-            <Text style={s.heroLabel}>
+            <Text style={[s.heroLabel, { color: colors.onPrimary }]}>Saldo do período</Text>
+            <Text style={[s.heroValue, { color: colors.onPrimary }]}>{money(report.finance.balance)}</Text>
+            <Text style={[s.heroLabel, { color: colors.onPrimary }]}>
               {formatReportOutcome(
                 report.finance.balance,
                 report.finance.savingsRatePercentage,
@@ -232,8 +232,8 @@ const s = StyleSheet.create({
   metric: { flex: 1, borderWidth: 1, borderRadius: radius.component, padding: 14, gap: 8 },
   metricValue: { fontFamily: 'Inter_800ExtraBold', fontSize: 18 },
   hero: { borderRadius: radius.card, padding: 20, gap: 8 },
-  heroLabel: { fontFamily: 'Inter_500Medium', color: '#fff', fontSize: 13 },
-  heroValue: { fontFamily: 'Inter_800ExtraBold', color: '#fff', fontSize: 30 },
+  heroLabel: { fontFamily: 'Inter_500Medium', fontSize: 13 },
+  heroValue: { fontFamily: 'Inter_800ExtraBold', fontSize: 30 },
   section: { fontFamily: 'Inter_700Bold', fontSize: 19, marginTop: 4 },
   card: { borderWidth: 1, borderRadius: radius.component, padding: 16, gap: 14 },
   summary: { fontFamily: 'Inter_700Bold', fontSize: 16 },
