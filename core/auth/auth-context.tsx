@@ -8,13 +8,13 @@ import { mobileLogin, mobileLogout, mobileRefresh } from './mobile-auth-api';
 import { clearRefreshToken, getInstallationId, getRefreshToken, replaceRefreshToken } from './secure-session';
 import { applySessionResponse, clearSession, createInitialSessionState } from './session-state';
 import type { SessionState } from './types';
-import { withAuthorizedAccessToken } from './authorized-request';
+import { withAuthorizedAccessToken, type AuthorizedRequestOptions } from './authorized-request';
 
 type AuthContextValue = SessionState & {
   isRestoring: boolean;
   signIn(email: string, password: string): Promise<void>;
   refresh(): Promise<string | null>;
-  authorizedRequest<T>(operation: (accessToken: string) => Promise<T>): Promise<T>;
+  authorizedRequest<T>(operation: (accessToken: string) => Promise<T>, options?: AuthorizedRequestOptions): Promise<T>;
   signOut(): Promise<void>;
 };
 
@@ -92,8 +92,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
     await accept(response);
   }, [accept]);
 
-  const authorizedRequest = useCallback(async <T,>(operation: (accessToken: string) => Promise<T>): Promise<T> => {
-    return withAuthorizedAccessToken(session.accessToken, refresh, operation);
+  const authorizedRequest = useCallback(async <T,>(operation: (accessToken: string) => Promise<T>, options?: AuthorizedRequestOptions): Promise<T> => {
+    return withAuthorizedAccessToken(session.accessToken, refresh, operation, options);
   }, [refresh, session.accessToken]);
 
   const signOut = useCallback(async () => {
