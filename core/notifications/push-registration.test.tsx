@@ -54,6 +54,7 @@ vi.mock('react-native', async () => {
     RefreshControl: host('RefreshControl'),
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
+    TextInput: host('TextInput'),
     View: host('View'),
   };
 });

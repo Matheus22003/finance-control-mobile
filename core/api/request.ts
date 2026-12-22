@@ -13,19 +13,20 @@ export class ApiError extends Error {
 
 export async function request<T>(
   path: string,
-  options: RequestInit = {},
+  { timeoutMs = REQUEST_TIMEOUT_MS, ...options }: RequestInit & { timeoutMs?: number } = {},
   accessToken?: string | null,
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
   headers.set('skip_zrok_interstitial', 'true');
-  if (options.body) headers.set('Content-Type', 'application/json');
+  if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   const callerSignal = options.signal;
   const abortFromCaller = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
   callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
 
   try {

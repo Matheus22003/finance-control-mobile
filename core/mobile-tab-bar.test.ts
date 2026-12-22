@@ -1,4 +1,5 @@
 import { Children, isValidElement } from 'react';
+import { router } from 'expo-router';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { BottomTabBarProps } from 'expo-router/js-tabs';
@@ -7,6 +8,8 @@ import { MobileTabBar } from '../components/MobileTabBar';
 vi.mock('expo-router', () => ({
   router: { push: vi.fn() },
 }));
+
+vi.mock('expo-symbols', () => ({ SymbolView: 'SymbolView' }));
 
 vi.mock('react-native', () => ({
   Pressable: 'Pressable',
@@ -22,6 +25,9 @@ vi.mock('@/components/useColorScheme', () => ({
 type TabButtonProps = {
   accessibilityLabel?: string;
   onPress?: () => void;
+  accessibilityState?: { selected: boolean };
+  children?: React.ReactNode;
+  style?: { minHeight: number; gap: number } | [{ top: number; height: number }, object];
 };
 
 function createTabBarProps(defaultPrevented = false) {
@@ -63,6 +69,21 @@ function findTabButton(tabBar: ReturnType<typeof MobileTabBar>, label: string) {
 }
 
 describe('MobileTabBar', () => {
+  it.each([0, 16, 24, 48, 56])('reserves the reported bottom inset (%i dp) exactly once', bottom => {
+    const { props } = createTabBarProps();
+    const tabBar = MobileTabBar({ ...props, insets: { ...props.insets, bottom } });
+    const [, layout] = tabBar.props.style;
+    expect(layout).toMatchObject({ height: 103 + bottom, paddingBottom: 10 + bottom });
+
+    const create = findTabButton(tabBar, 'Adicionar lançamento');
+    expect(create.props.style).toEqual([expect.objectContaining({ top: 0, height: 54 }), expect.anything()]);
+
+    const tab = findTabButton(tabBar, 'Finanças');
+    const [, label] = Children.toArray(tab.props.children);
+    expect(isValidElement<{ allowFontScaling?: boolean }>(label) && label.props.allowFontScaling).not.toBe(false);
+    expect(tab.props.style).toMatchObject({ minHeight: 48, gap: 2 });
+  });
+
   it('emits tabPress and navigates using the SDK route key', () => {
     const { props, emit, navigateToTab } = createTabBarProps();
     const financesButton = findTabButton(MobileTabBar(props), 'Finanças');
@@ -77,6 +98,19 @@ describe('MobileTabBar', () => {
     expect(navigateToTab).toHaveBeenCalledWith('finances-key');
   });
 
+  it('uses equally sized decorative icons and preserves the add action', () => {
+    const { props, navigateToTab } = createTabBarProps();
+    const tabBar = MobileTabBar(props);
+    for (const label of ['Início', 'Finanças']) {
+      const tab = findTabButton(tabBar, label);
+      const [icon] = Children.toArray(tab.props.children);
+      expect(isValidElement(icon) && icon.props).toMatchObject({ size: 20, accessible: false });
+    }
+    expect(findTabButton(tabBar, 'Início').props.accessibilityState).toEqual({ selected: true });
+    findTabButton(tabBar, 'Adicionar lançamento').props.onPress?.();
+    expect(router.push).toHaveBeenCalledWith('/create');
+    expect(navigateToTab).not.toHaveBeenCalled();
+  });
   it('does not navigate when the tabPress event is prevented', () => {
     const { props, emit, navigateToTab } = createTabBarProps(true);
     const financesButton = findTabButton(MobileTabBar(props), 'Finanças');
