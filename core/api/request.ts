@@ -19,7 +19,7 @@ export async function request<T>(
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
   headers.set('skip_zrok_interstitial', 'true');
-  if (options.body) headers.set('Content-Type', 'application/json');
+  if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
 
   const controller = new AbortController();
