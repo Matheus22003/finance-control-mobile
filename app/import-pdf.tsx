@@ -13,6 +13,7 @@ import {
 } from '@/core/api/pdf-import-api';
 import { ApiError } from '@/core/api/request';
 import { useAuth } from '@/core/auth/auth-context';
+import { SessionRenewedError } from '@/core/auth/authorized-request';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -35,6 +36,7 @@ function describeEntry(entry: ImportEntry) {
 }
 
 function importError(error: unknown, fallback: string) {
+  if (error instanceof SessionRenewedError) return 'Sessão renovada. Toque em Consultar importação e revise antes de continuar.';
   if (!(error instanceof ApiError)) return fallback;
   switch (error.status) {
     case 401: return 'Sua sessão expirou. Entre novamente.';
@@ -132,10 +134,11 @@ export default function ImportPdfScreen() {
     const entry = { ...edit.item.entry, description: edit.description.trim(), transactionDate: edit.date, amountCents: cents };
     void run('Recalculando conflitos…', async () => {
       try {
-        accept(await authorizedRequest(token => editImportItem(token, draft.id, edit.item, entry)));
+        accept(await authorizedRequest(token => editImportItem(token, draft.id, edit.item, entry), { replayOnUnauthorized: false }));
         setEdit(null);
       } catch (failure) {
-        if (!(failure instanceof ApiError) || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
+        if (!(failure instanceof ApiError) || failure instanceof SessionRenewedError
+          || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
           setNeedsCheck(true);
         }
         throw failure;
@@ -150,10 +153,11 @@ export default function ImportPdfScreen() {
       { text: 'Voltar à revisão', style: 'cancel' },
       { text: 'Confirmar', onPress: () => void run('Confirmando importação…', async () => {
         try {
-          const receipt = await authorizedRequest(token => confirmPdfImport(token, draft.id, choices));
+          const receipt = await authorizedRequest(token => confirmPdfImport(token, draft.id, choices), { replayOnUnauthorized: false });
           accept({ ...draft, status: 'CONFIRMED', items: [], receipt });
         } catch (failure) {
-          if (!(failure instanceof ApiError) || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
+          if (!(failure instanceof ApiError) || failure instanceof SessionRenewedError
+            || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
             setNeedsCheck(true);
           }
           throw failure;
