@@ -25,6 +25,7 @@ vi.mock('react-native', async () => {
   return {
     ActivityIndicator: host('ActivityIndicator'),
     Alert: { alert: testState.alert },
+    Modal: host('Modal'),
     Pressable: host('Pressable'),
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
@@ -200,12 +201,10 @@ async function openDraft(root: Root, fetchMock: ReturnType<typeof useRoutes>) {
   await press(root, 'Importar: Cafe Exemplo');
 }
 
-async function acceptConfirmAlert() {
-  const buttons = testState.alert.mock.calls.at(-1)?.[2] as { text: string; onPress?: () => void }[];
-  const confirm = buttons.find(button => button.text === 'Confirmar');
-  expect(confirm).toBeTruthy();
+async function acceptConfirmAlert(root: Root) {
+  const confirm = getByRole(root, 'button', 'Confirmar');
   await act(async () => {
-    confirm!.onPress?.();
+    confirm.props.onPress?.();
     await flushMicrotasks();
   });
 }
@@ -244,8 +243,10 @@ describe('PDF import screen session renewal', () => {
     const root = await renderScreen();
     await openDraft(root, fetchMock);
     await press(root, 'Confirmar importação');
-    expect(testState.alert.mock.calls[0]?.[1]).toBe('1 para importar, 0 para ignorar.');
-    await acceptConfirmAlert();
+    expect(getAllText(root)).toContain('Confirmar importação?');
+    expect(getAllText(root)).toContain('1 para importar, 0 para ignorar.');
+    expect(callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST')).toHaveLength(0);
+    await acceptConfirmAlert(root);
 
     const confirms = () => callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST');
     const gets = () => callsTo(fetchMock, (url, init) => /\/imports\/draft-1$/.test(url) && (init?.method ?? 'GET') === 'GET');
@@ -265,7 +266,7 @@ describe('PDF import screen session renewal', () => {
     expect(getByRole(root, 'button', 'Confirmar importação').props.accessibilityState?.disabled).toBe(false);
 
     await press(root, 'Confirmar importação');
-    await acceptConfirmAlert();
+    await acceptConfirmAlert(root);
     expect(confirms()).toHaveLength(2);
     expect(bearer(confirms()[1]![0], confirms()[1]![1])).toBe('Bearer rotated-token');
     expect(testState.refresh).toHaveBeenCalledOnce();
@@ -316,7 +317,7 @@ describe('PDF import screen session renewal', () => {
     const root = await renderScreen();
     await openDraft(root, fetchMock);
     await press(root, 'Confirmar importação');
-    await acceptConfirmAlert();
+    await acceptConfirmAlert(root);
 
     const confirms = callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST');
     expect(confirms).toHaveLength(1);
@@ -392,5 +393,29 @@ describe('PDF import screen session renewal', () => {
     const root = await renderScreen();
     await press(root, 'Selecionar PDF');
     expect(getAllText(root)).toContain('Confira se ele tem texto selecionável');
+  });
+
+  it('asks for confirmation in the app dialog with the same text and lets the person go back without confirming', async () => {
+    testState.accessToken = 'token';
+    const fetchMock = useRoutes();
+    const root = await renderScreen();
+    await openDraft(root, fetchMock);
+    await press(root, 'Confirmar importação');
+
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(getAllText(root)).toContain('Confirmar importação?');
+    expect(getAllText(root)).toContain('1 para importar, 0 para ignorar.');
+    expect(getByRole(root, 'button', 'Confirmar')).toBeTruthy();
+    expect(getByRole(root, 'button', 'Voltar à revisão')).toBeTruthy();
+
+    await press(root, 'Voltar à revisão');
+    expect(getAllText(root)).not.toContain('Confirmar importação?');
+    expect(callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST')).toHaveLength(0);
+    expect(getAllText(root)).toContain('Revisar lançamentos');
+
+    await press(root, 'Confirmar importação');
+    await acceptConfirmAlert(root);
+    expect(callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST')).toHaveLength(1);
+    expect(getAllText(root)).toContain('Importação concluída');
   });
 });
