@@ -4,10 +4,12 @@ const REQUEST_TIMEOUT_MS = 15_000;
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code: string | null;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code: string | null = null) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -32,8 +34,12 @@ export async function request<T>(
   try {
     const response = await fetch(apiUrl(path), { ...options, headers, signal: controller.signal });
     if (!response.ok) {
-      const detail = await response.json().catch(() => null) as { detail?: string; title?: string } | null;
-      throw new ApiError(detail?.detail || detail?.title || 'Não foi possível concluir a solicitação.', response.status);
+      const detail = await response.json().catch(() => null) as { detail?: string; title?: string; code?: string } | null;
+      throw new ApiError(
+        detail?.detail || detail?.title || 'Não foi possível concluir a solicitação.',
+        response.status,
+        typeof detail?.code === 'string' ? detail.code : null,
+      );
     }
     if (response.status === 204) return undefined as T;
     if (response.status === 202) {

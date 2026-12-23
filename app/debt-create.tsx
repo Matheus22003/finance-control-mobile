@@ -8,6 +8,7 @@ import { createDebt, getPeople, type Person } from '@/core/api/debts-api';
 import { getGroups, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatCents, isValidSplit, parseAmountToCents, remainingCents, type Share } from '@/core/finance/split';
+import { categoryLabel } from '@/core/finance/labels';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -129,8 +130,8 @@ export default function DebtCreate() {
           <Text style={[s.label, { color: colors.textMuted }]}>Categoria</Text>
           <View style={s.wrap}>
             {categories.map(value => (
-              <Pressable key={value} onPress={() => setCategory(value)} style={[s.chip, { backgroundColor: category === value ? colors.primary : colors.primarySoft }]}>
-                <Text style={{ color: category === value ? '#fff' : colors.primary, fontFamily: 'Inter_700Bold', fontSize: 12 }}>{value}</Text>
+              <Pressable key={value} accessibilityRole="button" accessibilityLabel={categoryLabel(value)} accessibilityState={{ selected: category === value }} onPress={() => setCategory(value)} style={[s.chip, { backgroundColor: category === value ? colors.primary : colors.primarySoft }]}>
+                <Text style={{ color: category === value ? '#fff' : colors.primary, fontFamily: 'Inter_700Bold', fontSize: 12 }}>{categoryLabel(value)}</Text>
               </Pressable>
             ))}
           </View>

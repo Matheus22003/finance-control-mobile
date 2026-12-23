@@ -6,6 +6,7 @@ import { File } from 'expo-file-system';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Screen } from '@/components/Screen';
+import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
 import {
   confirmPdfImport, editImportItem, getPdfImport, PDF_MAX_BYTES, reviewChoices, uploadPdf,
@@ -15,6 +16,7 @@ import { ApiError } from '@/core/api/request';
 import { useAuth } from '@/core/auth/auth-context';
 import { SessionRenewedError } from '@/core/auth/authorized-request';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
+import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
 import { palette, radius } from '@/constants/Colors';
 
 const pageSize = 15;
@@ -25,14 +27,23 @@ const matchReasons = {
   NEAR_DATE_AMOUNT_DESCRIPTION: 'Data próxima, mesmo valor e descrição',
 };
 
-function validDate(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+function describeEntry(entry: ImportEntry) {
+  return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${brl.format(entry.amountCents / 100)} · ${isoDateToBr(entry.transactionDate)}`;
 }
 
-function describeEntry(entry: ImportEntry) {
-  return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${brl.format(entry.amountCents / 100)} · ${entry.transactionDate.split('-').reverse().join('/')}`;
+function importCodeMessage(code: string | null) {
+  switch (code) {
+    case 'PDF_PASSWORD_REQUIRED':
+      return 'Este PDF pede senha para abrir. Baixe no banco a versão sem senha (ou use o extrato em PDF normal) e importe de novo.';
+    case 'PDF_NO_SUPPORTED_ROWS':
+      return 'O PDF abriu, mas não encontramos lançamentos nele. Confira se é um extrato ou uma fatura (não um comprovante ou resumo) e se o texto pode ser selecionado.';
+    case 'PDF_UNREADABLE':
+      return 'Não conseguimos ler este PDF. Se for uma foto ou digitalização (imagem), baixe o extrato original em PDF pelo site ou app do banco.';
+    case 'PDF_TOO_MANY_PAGES':
+      return 'Este PDF tem páginas demais. Importe um período menor, de até 20 páginas.';
+    default:
+      return null;
+  }
 }
 
 function importError(error: unknown, fallback: string) {
@@ -43,7 +54,8 @@ function importError(error: unknown, fallback: string) {
     case 404: return 'Este rascunho não está mais disponível.';
     case 413: return 'O PDF pode ter até 5 MiB.';
     case 415: return 'Escolha um arquivo PDF.';
-    case 422: return 'Não foi possível extrair os lançamentos. Escolha um PDF com texto selecionável, sem senha, de até 20 páginas e 500 itens.';
+    case 422: return importCodeMessage(error.code)
+      ?? 'Não foi possível ler os lançamentos deste PDF. Confira se ele tem texto selecionável (não é foto ou digitalização) e no máximo 20 páginas.';
     case 429: return 'Há muitos envios agora. Aguarde alguns instantes e tente novamente.';
     default: return fallback;
   }
@@ -92,9 +104,10 @@ export default function ImportPdfScreen() {
   }
 
   function pick() {
-    const date = periodEnd.trim();
-    if (date && !validDate(date)) {
-      setError('Informe uma data válida no formato AAAA-MM-DD.');
+    const typed = periodEnd.trim();
+    const period = typed ? brDateToIso(typed) ?? '' : '';
+    if (typed && !period) {
+      setError('Informe uma data válida no formato dd/mm/aaaa.');
       return;
     }
     void run('Lendo o PDF…', async () => {
@@ -111,7 +124,7 @@ export default function ImportPdfScreen() {
       }
       const body = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
       setBusy('Enviando e comparando lançamentos…');
-      accept(await authorizedRequest(token => uploadPdf(token, body, kind, date)));
+      accept(await authorizedRequest(token => uploadPdf(token, body, kind, period)));
     }, 'Não foi possível importar. Confira a conexão e escolha o mesmo PDF para tentar novamente.');
   }
 
@@ -127,11 +140,12 @@ export default function ImportPdfScreen() {
     if (!draft || !edit) return;
     const parts = /^(\d+)(?:[,.](\d{1,2}))?$/.exec(edit.amount.trim());
     const cents = parts ? Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2, '0')) : 0;
-    if (!Number.isSafeInteger(cents) || cents <= 0 || !validDate(edit.date) || !edit.description.trim()) {
-      setError('Informe descrição, data válida e valor positivo com até duas casas decimais.');
+    const isoDate = brDateToIso(edit.date);
+    if (!Number.isSafeInteger(cents) || cents <= 0 || !isoDate || !edit.description.trim()) {
+      setError('Informe descrição, data válida (dd/mm/aaaa) e valor positivo com até duas casas decimais.');
       return;
     }
-    const entry = { ...edit.item.entry, description: edit.description.trim(), transactionDate: edit.date, amountCents: cents };
+    const entry = { ...edit.item.entry, description: edit.description.trim(), transactionDate: isoDate, amountCents: cents };
     void run('Recalculando conflitos…', async () => {
       try {
         accept(await authorizedRequest(token => editImportItem(token, draft.id, edit.item, entry), { replayOnUnauthorized: false }));
@@ -192,6 +206,10 @@ export default function ImportPdfScreen() {
     </View>;
   }
 
+  function dateField(label: string, value: string, onChangeText: (value: string) => void, editable: boolean) {
+    return <DateField label={label} value={value} onChangeText={onChangeText} colors={colors} editable={editable} />;
+  }
+
   if (isRestoring) return <Screen><ActivityIndicator color={colors.primary} /></Screen>;
   if (!accessToken) return <Redirect href="/login" />;
 
@@ -231,7 +249,7 @@ export default function ImportPdfScreen() {
             <View style={card}>
               <Text accessibilityRole="header" style={title}>Editar lançamento</Text>
               {field('Descrição', { value: edit.description, onChangeText: description => setEdit({ ...edit, description }) })}
-              {field('Data', { value: edit.date, placeholder: 'AAAA-MM-DD', maxLength: 10, onChangeText: date => setEdit({ ...edit, date }) })}
+              {dateField('Data', edit.date, date => setEdit({ ...edit, date }), !busy && !needsCheck)}
               {field('Valor em reais', { value: edit.amount, keyboardType: 'decimal-pad', onChangeText: amount => setEdit({ ...edit, amount }) })}
               {button('Recalcular conflitos', saveEdit, { primary: true, disabled: needsCheck })}
               {button('Cancelar edição', () => { setEdit(null); setError(''); })}
@@ -255,7 +273,7 @@ export default function ImportPdfScreen() {
                     {button('Ignorar', () => decide(item, 'SKIP'), { disabled: needsCheck, selected: decisions.get(item.id)?.decision === 'SKIP', context: item.entry.description })}
                     {button('Editar', () => {
                       setError('');
-                      setEdit({ item, description: item.entry.description, date: item.entry.transactionDate, amount: (item.entry.amountCents / 100).toFixed(2).replace('.', ',') });
+                      setEdit({ item, description: item.entry.description, date: isoDateToBr(item.entry.transactionDate), amount: (item.entry.amountCents / 100).toFixed(2).replace('.', ',') });
                     }, { disabled: needsCheck, context: item.entry.description })}
                   </View>
                 </View>
@@ -276,7 +294,7 @@ export default function ImportPdfScreen() {
             {button('Extrato', () => setKind('STATEMENT'), { selected: kind === 'STATEMENT' })}
             {button('Fatura', () => setKind('CARD_BILL'), { selected: kind === 'CARD_BILL' })}
           </View>
-          {field('Fim do período (se o PDF não informa o ano)', { value: periodEnd, onChangeText: setPeriodEnd, placeholder: 'AAAA-MM-DD', maxLength: 10 })}
+          {dateField('Fim do período (se o PDF não informa o ano)', periodEnd, setPeriodEnd, !busy && !needsCheck)}
           {button('Selecionar PDF', pick, { primary: true })}
         </View>
       )}
