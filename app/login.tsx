@@ -16,11 +16,14 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useAuth } from '@/core/auth/auth-context';
 import { getLoginFeedback, type LoginFeedback } from '@/core/auth/login-feedback';
+import { useOffline } from '@/core/offline/context';
+import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
 export default function Login() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { accessToken, isRestoring, signIn } = useAuth();
+  const offline = useOffline();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -51,6 +54,11 @@ export default function Login() {
     setFeedback(null);
     setSubmitting(true);
     try {
+      if (offline.offline && !(await offline.refreshOnline().catch(() => false))) {
+        Keyboard.dismiss();
+        setFeedback({ title: OFFLINE_TITLE, message: offlineGuidance('entrar na sua conta') });
+        return;
+      }
       await signIn(email, password);
     } catch (error) {
       Keyboard.dismiss();
@@ -72,6 +80,11 @@ export default function Login() {
       <View style={styles.heading}>
         <Text style={[styles.title, { color: colors.text }]}>Bem-vindo de volta</Text>
         <Text style={[styles.muted, { color: colors.textMuted }]}>Entre para ver seu Finance Control.</Text>
+        {offline.offline ? (
+          <Text accessibilityRole="alert" style={[styles.offline, { color: colors.warning }]}>
+            Sem conexão com o servidor. Entre quando estiver com internet.
+          </Text>
+        ) : null}
       </View>
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <Field
@@ -174,6 +187,7 @@ const styles = StyleSheet.create({
   heading: { gap: 8 },
   title: { fontFamily: 'Inter_800ExtraBold', fontSize: 30, letterSpacing: -1 },
   muted: { fontFamily: 'Inter_400Regular', fontSize: 15 },
+  offline: { fontFamily: 'Inter_500Medium', fontSize: 13, lineHeight: 19 },
   card: { borderWidth: 1, borderRadius: radius.card, gap: 16, padding: 20 },
   field: { gap: 7 },
   label: { fontFamily: 'Inter_700Bold', fontSize: 13 },

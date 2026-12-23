@@ -43,7 +43,7 @@ export type OfflineControllerDeps = {
   maxRetries?: number;
 };
 
-export type OfflineSnapshot = { userId: string | null; items: OfflineItem[]; online: boolean };
+export type OfflineSnapshot = { userId: string | null; items: OfflineItem[]; online: boolean; checked?: boolean };
 
 export type RemoveResult = 'done' | 'failed' | 'queued' | 'cancelled';
 
@@ -182,6 +182,7 @@ export class OfflineController {
   private activeUserId: string | null = null;
   private running: Promise<void> | null = null;
   private online = false;
+  private checked = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private completedRounds = 0;
@@ -217,6 +218,8 @@ export class OfflineController {
     this.clearTimer();
     if (!userId) {
       this.emit();
+      // Sem conta ativa (login/cadastro): a checagem de conexão continua valendo para as telas.
+      void this.syncNow();
       return;
     }
     if (!this.queues.has(userId)) {
@@ -478,6 +481,15 @@ export class OfflineController {
     return this.running;
   }
 
+  /** Refaz a checagem real de conexão agora, mesmo sem fila ou conta ativa, e atualiza `online`. */
+  async refreshOnline(): Promise<boolean> {
+    if (this.disposed) return this.online;
+    const online = await this.deps.checkOnline();
+    if (this.disposed) return online;
+    this.setOnline(online);
+    return online;
+  }
+
   /** Libera o temporizador pendente (desmontagem do provedor). */
   dispose(): void {
     this.disposed = true;
@@ -487,7 +499,12 @@ export class OfflineController {
   private async runLoop(): Promise<void> {
     this.clearTimer();
     const userId = this.activeUserId;
-    if (!userId) return;
+    if (!userId) {
+      // Logado fora: só atualiza o estado de conexão para login/cadastro saberem se há servidor.
+      const online = await this.deps.checkOnline();
+      if (this.activeUserId === null && !this.disposed) this.setOnline(online);
+      return;
+    }
     const wasOnline = this.online;
     const online = await this.deps.checkOnline();
     if (online && !wasOnline) {
@@ -666,11 +683,12 @@ export class OfflineController {
 
   private setOnline(online: boolean): void {
     this.online = online;
+    this.checked = true;
     this.emit();
   }
 
   private emit(): void {
-    this.deps.onQueueChanged?.({ userId: this.activeUserId, items: this.items(), online: this.online });
+    this.deps.onQueueChanged?.({ userId: this.activeUserId, items: this.items(), online: this.online, checked: this.checked });
   }
 
   private requireUser(): string {

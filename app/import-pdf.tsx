@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Screen } from '@/components/Screen';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { DateField } from '@/components/DateField';
+import { OfflineNotice } from '@/components/OfflineNotice';
 import { useColorScheme } from '@/components/useColorScheme';
 import {
   confirmPdfImport, editImportItem, getPdfImport, PDF_MAX_BYTES, reviewChoices, uploadPdf,
@@ -18,6 +19,8 @@ import { useAuth } from '@/core/auth/auth-context';
 import { SessionRenewedError } from '@/core/auth/authorized-request';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
+import { useOffline } from '@/core/offline/context';
+import { offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
 const pageSize = 15;
@@ -68,6 +71,7 @@ export default function ImportPdfScreen() {
   const insets = useSafeAreaInsets();
   const { accessToken, isRestoring, authorizedRequest } = useAuth();
   const notifyRefresh = useNotifyRefreshHint();
+  const offline = useOffline();
   const busyRef = useRef(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -106,6 +110,10 @@ export default function ImportPdfScreen() {
   }
 
   function pick() {
+    if (offline.offline) {
+      setError(offlineGuidance('importar um PDF'));
+      return;
+    }
     const typed = periodEnd.trim();
     const period = typed ? brDateToIso(typed) ?? '' : '';
     if (typed && !period) {
@@ -132,6 +140,10 @@ export default function ImportPdfScreen() {
 
   function checkDraft() {
     if (!draft) return;
+    if (offline.offline) {
+      setError(offlineGuidance('consultar a importação'));
+      return;
+    }
     void run('Consultando importação…', async () => {
       accept(await authorizedRequest(token => getPdfImport(token, draft.id)));
       setEdit(null);
@@ -140,6 +152,10 @@ export default function ImportPdfScreen() {
 
   function saveEdit() {
     if (!draft || !edit) return;
+    if (offline.offline) {
+      setError(offlineGuidance('recalcular os conflitos'));
+      return;
+    }
     const parts = /^(\d+)(?:[,.](\d{1,2}))?$/.exec(edit.amount.trim());
     const cents = parts ? Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2, '0')) : 0;
     const isoDate = brDateToIso(edit.date);
@@ -164,6 +180,10 @@ export default function ImportPdfScreen() {
 
   function confirm(choices: ImportChoice[]) {
     if (!draft) return;
+    if (offline.offline) {
+      setError(offlineGuidance('confirmar a importação'));
+      return;
+    }
     setPendingChoices(choices);
   }
 
@@ -175,6 +195,10 @@ export default function ImportPdfScreen() {
     const choices = pendingChoices;
     setPendingChoices(null);
     if (!draft || !choices) return;
+    if (offline.offline) {
+      setError(offlineGuidance('confirmar a importação'));
+      return;
+    }
     void run('Confirmando importação…', async () => {
       try {
         const receipt = await authorizedRequest(token => confirmPdfImport(token, draft.id, choices), { replayOnUnauthorized: false });
@@ -193,8 +217,10 @@ export default function ImportPdfScreen() {
     setDecisions(previous => new Map(previous).set(item.id, { itemId: item.id, reviewToken: item.reviewToken, decision }));
   }
 
-  function button(label: string, onPress: () => void, options: { disabled?: boolean; selected?: boolean; primary?: boolean; context?: string } = {}) {
-    const disabled = Boolean(busy || options.disabled);
+  function button(label: string, onPress: () => void, options: { disabled?: boolean; selected?: boolean; primary?: boolean; context?: string; offlineOk?: boolean } = {}) {
+    // Sem servidor, tudo que fala com a API fica desligado; navegação e "Verificar conexão" continuam.
+    const offlineBlocked = offline.offline && !options.offlineOk;
+    const disabled = Boolean(busy || options.disabled || offlineBlocked);
     return (
       <Pressable accessibilityRole="button" accessibilityLabel={options.context ? `${label}: ${options.context}` : label}
         accessibilityState={{ disabled, selected: options.selected }} onPress={onPress} disabled={disabled}
@@ -233,18 +259,19 @@ export default function ImportPdfScreen() {
 
   return (
     <Screen avoidKeyboard>
-      {button('‹ Voltar', () => router.back())}
+      {button('‹ Voltar', () => router.back(), { offlineOk: true })}
       <Text accessibilityRole="header" style={[s.heading, { color: colors.text }]}>Importar PDF</Text>
       {!!busy && <View accessible accessibilityLiveRegion="polite" style={s.row}>
         <ActivityIndicator color={colors.primary} /><Text style={text}>{busy}</Text>
       </View>}
       {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text}>{error}</Text>}
+      {offline.offline && <OfflineNotice message="importar PDF" />}
 
       {draft?.receipt ? (
         <View style={card}>
           <Text accessibilityRole="header" style={title}>Importação concluída</Text>
           <Text style={text}>Salvos: {draft.receipt.saved.length} · Ignorados: {draft.receipt.skippedCount}</Text>
-          {button('Voltar para Finanças', () => router.back(), { primary: true })}
+          {button('Voltar para Finanças', () => router.back(), { primary: true, offlineOk: true })}
         </View>
       ) : draft ? (
         <>
@@ -261,7 +288,7 @@ export default function ImportPdfScreen() {
               {dateField('Data', edit.date, date => setEdit({ ...edit, date }), !busy && !needsCheck)}
               {field('Valor em reais', { value: edit.amount, keyboardType: 'decimal-pad', onChangeText: amount => setEdit({ ...edit, amount }) })}
               {button('Recalcular conflitos', saveEdit, { primary: true, disabled: needsCheck })}
-              {button('Cancelar edição', () => { setEdit(null); setError(''); })}
+              {button('Cancelar edição', () => { setEdit(null); setError(''); }, { offlineOk: true })}
             </View>
           ) : (
             <>

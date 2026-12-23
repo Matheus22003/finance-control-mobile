@@ -17,11 +17,14 @@ import { useAuth } from '@/core/auth/auth-context';
 import { ApiError } from '@/core/api/request';
 import { registerMobileAccount, resendMobileConfirmation } from '@/core/auth/mobile-auth-api';
 import { validateRegistration, type RegistrationField } from '@/core/auth/registration-validation';
+import { useOffline } from '@/core/offline/context';
+import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
 export default function Register() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { accessToken, isRestoring } = useAuth();
+  const offline = useOffline();
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -80,6 +83,11 @@ export default function Register() {
     Keyboard.dismiss();
     setSubmitting(true);
     try {
+      const online = !offline.offline || (await offline.refreshOnline().catch(() => false));
+      if (!online) {
+        setFormError(offlineGuidance('criar sua conta'));
+        return;
+      }
       const response = await registerMobileAccount({
         displayName: normalizedName,
         email: normalizedEmail,
@@ -102,6 +110,11 @@ export default function Register() {
     setStatusMessage(null);
     setResending(true);
     try {
+      const online = !offline.offline || (await offline.refreshOnline().catch(() => false));
+      if (!online) {
+        setFormError(offlineGuidance('reenviar o e-mail de confirmação'));
+        return;
+      }
       await resendMobileConfirmation(registrationEmail);
       setStatusMessage('Se houver uma conta pendente para esse e-mail, enviaremos um novo link.');
     } catch (error) {
@@ -151,6 +164,11 @@ export default function Register() {
           <View style={styles.heading}>
             <Text style={[styles.title, { color: colors.text }]}>Crie sua conta</Text>
             <Text style={[styles.body, { color: colors.textMuted }]}>Cadastre-se para organizar suas finanças em todos os seus dispositivos.</Text>
+            {offline.offline ? (
+              <Text accessibilityRole="alert" style={[styles.offline, { color: colors.warning }]}>
+                {`${OFFLINE_TITLE}. Para criar sua conta, conecte-se à internet e tente novamente.`}
+              </Text>
+            ) : null}
           </View>
           <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
             {formError ? (
@@ -275,6 +293,7 @@ const styles = StyleSheet.create({
   heading: { gap: 8 },
   title: { fontFamily: 'Inter_800ExtraBold', fontSize: 28, letterSpacing: -0.8 },
   body: { fontFamily: 'Inter_400Regular', fontSize: 14, lineHeight: 21 },
+  offline: { fontFamily: 'Inter_500Medium', fontSize: 13, lineHeight: 19 },
   card: { borderWidth: 1, borderRadius: radius.card, gap: 14, padding: 20 },
   field: { gap: 7 },
   label: { fontFamily: 'Inter_700Bold', fontSize: 13 },

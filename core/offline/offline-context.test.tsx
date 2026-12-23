@@ -63,7 +63,7 @@ let latest: OfflineContextValue | null = null;
 
 function Probe() {
   latest = useOffline();
-  return createElement('Text', null, `items:${latest.items.map(item => `${item.op}:${item.status}`).join(',') || 'none'}|online:${latest.online}|pending:${latest.hasPending}`);
+  return createElement('Text', null, `items:${latest.items.map(item => `${item.op}:${item.status}`).join(',') || 'none'}|online:${latest.online}|pending:${latest.hasPending}|offline:${latest.offline}`);
 }
 (Probe as unknown as { displayName?: string }).displayName = 'Probe';
 
@@ -133,7 +133,7 @@ describe('OfflineProvider', () => {
 
     // A fila carregada é enviada sozinha assim que o provedor assume a conta.
     expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
-    expect(textOf(root)).toBe('items:none|online:true|pending:false');
+    expect(textOf(root)).toBe('items:none|online:true|pending:false|offline:false');
     expect(testState.notifyRefreshHint).toHaveBeenCalledOnce();
     expect(storage.data['user-a']!.items).toEqual([]);
   });
@@ -369,6 +369,60 @@ describe('OfflineProvider', () => {
     expect(result).toEqual({ status: 'queued' });
     expect(textOf(root)).toContain('items:update:pending|online:false|pending:true');
     expect(bundle.calls).toHaveLength(1);
+  });
+
+  it('keeps tracking the connection with no signed-in account, without touching any queue', async () => {
+    testState.user = null;
+    testState.accessToken = null;
+    let online = false;
+    const bundle = makeApi();
+    const { root } = await renderProvider(createMemoryStorage(), bundle, async () => online);
+    await act(async () => { await flush(); });
+    expect(textOf(root)).toContain('online:false');
+    expect(bundle.calls).toEqual([]);
+
+    online = true;
+    await act(async () => {
+      for (const listener of testState.networkListeners) listener({ isConnected: true, isInternetReachable: true });
+      await flush();
+    });
+    expect(textOf(root)).toContain('online:true');
+    expect(bundle.calls).toEqual([]);
+  });
+
+  it('flips the shared connection state to offline right away when the device reports no network', async () => {
+    let reachable = true;
+    const checkOnlineImpl = vi.fn(async () => reachable);
+    const { root } = await renderProvider(createMemoryStorage(), makeApi(), checkOnlineImpl);
+    await act(async () => { await flush(); });
+    expect(textOf(root)).toContain('online:true');
+
+    // A rede do aparelho caiu: o estado compartilhado muda na hora, sem esperar o próximo /health.
+    reachable = false;
+    await act(async () => {
+      for (const listener of testState.networkListeners) listener({ isConnected: false, isInternetReachable: false });
+      await flush();
+    });
+    expect(textOf(root)).toContain('online:false');
+
+    // O botão "Verificar conexão" consulta de novo na hora, mesmo com a fila vazia.
+    reachable = true;
+    await act(async () => { expect(await latest!.refreshOnline()).toBe(true); await flush(); });
+    expect(textOf(root)).toContain('online:true');
+  });
+
+  it('only reports offline after a real check failed (not while the first check is still pending)', async () => {
+    let finish!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    const { root } = await renderProvider(createMemoryStorage(), makeApi(), () => pending);
+    // Antes da primeira confirmação, online é falso mas a tela não deve se declarar sem conexão.
+    expect(textOf(root)).toContain('online:false|pending:false|offline:false');
+
+    await act(async () => { finish(false); await flush(); });
+    expect(textOf(root)).toContain('online:false|pending:false|offline:true');
+
+    await act(async () => { expect(await latest!.refreshOnline()).toBe(false); await flush(); });
+    expect(textOf(root)).toContain('offline:true');
   });
 
   it('exposes a safe default when used without the provider', async () => {
