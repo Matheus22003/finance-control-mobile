@@ -323,4 +323,49 @@ describe('PDF import screen session renewal', () => {
     expect(getAllText(root)).toContain('Sua sessão expirou. Entre novamente.');
     expect(queryByRole(root, 'button', 'Consultar importação')).toBeUndefined();
   });
+
+  it('shows dates as dd/mm/aaaa and sends the API shape when editing', async () => {
+    const fetchMock = useRoutes();
+    const root = await renderScreen();
+    await openDraft(root, fetchMock);
+    expect(getAllText(root)).toContain('08/12/2026');
+    expect(getAllText(root)).not.toContain('2026-12-08');
+
+    await press(root, 'Editar: Cafe Exemplo');
+    const dateInput = () => root.container.queryAll(
+      instance => instance.type === 'TextInput' && String(instance.props.accessibilityLabel).startsWith('Data'),
+      { includeSelf: true },
+    )[0]!;
+    expect(dateInput().props.value).toBe('08/12/2026');
+    expect(dateInput().props.placeholder).toBe('dd/mm/aaaa');
+
+    await act(async () => {
+      dateInput().props.onChangeText?.('09/12/2026');
+      await flushMicrotasks();
+    });
+    expect(dateInput().props.value).toBe('09/12/2026');
+
+    await press(root, 'Recalcular conflitos');
+    const edits = callsTo(fetchMock, (url, init) => url.includes('/items/item-1') && init?.method === 'PUT');
+    expect(edits).toHaveLength(1);
+    expect(JSON.parse(String(edits[0]![1]?.body)).entry.transactionDate).toBe('2026-12-09');
+  });
+
+  it('refuses an impossible date typed in the mask and keeps the draft untouched', async () => {
+    const fetchMock = useRoutes();
+    const root = await renderScreen();
+    await openDraft(root, fetchMock);
+    await press(root, 'Editar: Cafe Exemplo');
+    const dateInput = () => root.container.queryAll(
+      instance => instance.type === 'TextInput' && String(instance.props.accessibilityLabel).startsWith('Data'),
+      { includeSelf: true },
+    )[0]!;
+    await act(async () => {
+      dateInput().props.onChangeText?.('31/02/2026');
+      await flushMicrotasks();
+    });
+    await press(root, 'Recalcular conflitos');
+    expect(callsTo(fetchMock, (url, init) => url.includes('/items/item-1') && init?.method === 'PUT')).toHaveLength(0);
+    expect(getAllText(root)).toContain('Informe descrição, data válida (dd/mm/aaaa)');
+  });
 });

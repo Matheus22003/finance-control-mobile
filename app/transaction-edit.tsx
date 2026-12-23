@@ -11,6 +11,7 @@ import {
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
 import { Screen } from '@/components/Screen';
+import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
 import {
   convertTransaction,
@@ -25,6 +26,7 @@ import {
   parseTransactionAmount,
   type TransactionKind,
 } from '@/core/finance/transaction-edit';
+import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
 import { palette, radius } from '@/constants/Colors';
 
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'] as const;
@@ -62,7 +64,7 @@ export default function TransactionEdit() {
       .then(transaction => {
         setDescription(transaction.description);
         setAmount(String(transaction.amount));
-        setDate(transaction.transactionDate);
+        setDate(isoDateToBr(transaction.transactionDate));
         if ('category' in transaction && typeof transaction.category === 'string') {
           setCategory(transaction.category);
         }
@@ -73,8 +75,9 @@ export default function TransactionEdit() {
 
   async function save() {
     const parsedAmount = parseTransactionAmount(amount);
-    if (!description.trim() || parsedAmount === null || parsedAmount <= 0 || !date) {
-      Alert.alert('Revise os dados', 'Informe descrição, valor positivo e data.');
+    const transactionDate = brDateToIso(date);
+    if (!description.trim() || parsedAmount === null || parsedAmount <= 0 || !transactionDate) {
+      Alert.alert('Revise os dados', 'Informe descrição, valor positivo e uma data válida (dd/mm/aaaa).');
       return;
     }
 
@@ -92,19 +95,19 @@ export default function TransactionEdit() {
           ? updateExpense(token, id, {
             description: description.trim(),
             amount: parsedAmount,
-            transactionDate: date,
+            transactionDate: transactionDate,
             category,
           })
           : updateIncome(token, id, {
             description: description.trim(),
             amount: parsedAmount,
-            transactionDate: date,
+            transactionDate: transactionDate,
           }));
       } else {
         const conversion = buildTransactionConversionRequest(sourceKind, targetKind, {
           description,
           amount: parsedAmount,
-          transactionDate: date,
+          transactionDate: transactionDate,
           category,
         });
         await authorizedRequest(token => convertTransaction(token, id, conversion));
@@ -167,7 +170,7 @@ export default function TransactionEdit() {
             keyboardType="decimal-pad"
             colors={colors}
           />
-          <Field label="Data (AAAA-MM-DD)" value={date} onChangeText={setDate} colors={colors} />
+          <DateField label="Data" value={date} onChangeText={setDate} colors={colors} editable={!saving} />
 
           {targetKind === 'expense' ? (
             <>
