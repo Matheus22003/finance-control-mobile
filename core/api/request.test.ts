@@ -57,6 +57,24 @@ describe('request', () => {
     );
   });
 
+  it('keeps the problem code so callers can explain the exact failure', async () => {
+    stubFetch(respondWith(422, { detail: 'PDF relies on encryption.', code: 'PDF_PASSWORD_REQUIRED' }));
+
+    const error = await request('/api/v1/finance/pdf-imports', {}, 'token').catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(422);
+    expect((error as ApiError).code).toBe('PDF_PASSWORD_REQUIRED');
+  });
+
+  it('leaves the code empty when the problem has none', async () => {
+    stubFetch(respondWith(409, { detail: 'This import is already confirmed.' }));
+
+    const error = await request('/api/v1/finance/pdf-imports/1/confirm', {}, 'token').catch((failure: unknown) => failure);
+
+    expect((error as ApiError).code).toBeNull();
+  });
+
   it('falls back to the problem title when no detail is present', async () => {
     stubFetch(respondWith(403, { title: 'Email not confirmed' }));
 

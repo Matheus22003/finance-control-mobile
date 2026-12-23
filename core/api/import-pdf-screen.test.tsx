@@ -368,4 +368,29 @@ describe('PDF import screen session renewal', () => {
     expect(callsTo(fetchMock, (url, init) => url.includes('/items/item-1') && init?.method === 'PUT')).toHaveLength(0);
     expect(getAllText(root)).toContain('Informe descrição, data válida (dd/mm/aaaa)');
   });
+
+  it('explains a PDF that needs a password instead of a generic failure', async () => {
+    const fetchMock = useRoutes();
+    routes.upload = () => json({ detail: 'PDF relies on encryption.', code: 'PDF_PASSWORD_REQUIRED' }, 422);
+    const root = await renderScreen();
+    await press(root, 'Selecionar PDF');
+    expect(callsTo(fetchMock, (url, init) => init?.method === 'POST')).toHaveLength(1);
+    expect(getAllText(root)).toContain('Este PDF pede senha para abrir');
+  });
+
+  it('explains a PDF where no transaction row was recognised', async () => {
+    useRoutes();
+    routes.upload = () => json({ detail: 'No supported rows.', code: 'PDF_NO_SUPPORTED_ROWS' }, 422);
+    const root = await renderScreen();
+    await press(root, 'Selecionar PDF');
+    expect(getAllText(root)).toContain('não encontramos lançamentos nele');
+  });
+
+  it('keeps a generic message when the service sends no code', async () => {
+    useRoutes();
+    routes.upload = () => json({ detail: 'Unprocessable.' }, 422);
+    const root = await renderScreen();
+    await press(root, 'Selecionar PDF');
+    expect(getAllText(root)).toContain('Confira se ele tem texto selecionável');
+  });
 });

@@ -31,6 +31,21 @@ function describeEntry(entry: ImportEntry) {
   return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${brl.format(entry.amountCents / 100)} · ${isoDateToBr(entry.transactionDate)}`;
 }
 
+function importCodeMessage(code: string | null) {
+  switch (code) {
+    case 'PDF_PASSWORD_REQUIRED':
+      return 'Este PDF pede senha para abrir. Baixe no banco a versão sem senha (ou use o extrato em PDF normal) e importe de novo.';
+    case 'PDF_NO_SUPPORTED_ROWS':
+      return 'O PDF abriu, mas não encontramos lançamentos nele. Confira se é um extrato ou uma fatura (não um comprovante ou resumo) e se o texto pode ser selecionado.';
+    case 'PDF_UNREADABLE':
+      return 'Não conseguimos ler este PDF. Se for uma foto ou digitalização (imagem), baixe o extrato original em PDF pelo site ou app do banco.';
+    case 'PDF_TOO_MANY_PAGES':
+      return 'Este PDF tem páginas demais. Importe um período menor, de até 20 páginas.';
+    default:
+      return null;
+  }
+}
+
 function importError(error: unknown, fallback: string) {
   if (error instanceof SessionRenewedError) return 'Sessão renovada. Toque em Consultar importação e revise antes de continuar.';
   if (!(error instanceof ApiError)) return fallback;
@@ -39,7 +54,8 @@ function importError(error: unknown, fallback: string) {
     case 404: return 'Este rascunho não está mais disponível.';
     case 413: return 'O PDF pode ter até 5 MiB.';
     case 415: return 'Escolha um arquivo PDF.';
-    case 422: return 'Não foi possível ler os lançamentos deste PDF. Se ele pede senha para abrir, baixe a versão sem senha no banco e tente de novo. Também vale conferir se o arquivo tem texto selecionável (não é foto ou digitalização) e no máximo 20 páginas.';
+    case 422: return importCodeMessage(error.code)
+      ?? 'Não foi possível ler os lançamentos deste PDF. Confira se ele tem texto selecionável (não é foto ou digitalização) e no máximo 20 páginas.';
     case 429: return 'Há muitos envios agora. Aguarde alguns instantes e tente novamente.';
     default: return fallback;
   }
