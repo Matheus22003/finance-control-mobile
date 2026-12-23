@@ -27,6 +27,7 @@ import {
   type TransactionKind,
 } from '@/core/finance/transaction-edit';
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
+import { categoryLabel } from '@/core/finance/labels';
 import { palette, radius } from '@/constants/Colors';
 
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'] as const;
@@ -182,7 +183,7 @@ export default function TransactionEdit() {
                     <Pressable
                       key={value}
                       accessibilityRole="button"
-                      accessibilityLabel={value}
+                      accessibilityLabel={categoryLabel(value)}
                       accessibilityState={{ selected, disabled: saving }}
                       disabled={saving}
                       onPress={() => setCategory(value)}
@@ -196,7 +197,7 @@ export default function TransactionEdit() {
                         fontFamily: 'Inter_700Bold',
                         fontSize: 12,
                       }}>
-                        {value}
+                        {categoryLabel(value)}
                       </Text>
                     </Pressable>
                   );
@@ -231,6 +232,7 @@ function Field({
       <Text style={[styles.label, { color: colors.textMuted }]}>{label}</Text>
       <TextInput
         {...props}
+        accessibilityLabel={props.accessibilityLabel ?? label}
         placeholderTextColor={colors.textMuted}
         style={[styles.input, { color: colors.text, borderColor: colors.border }]}
       />
