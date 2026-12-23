@@ -1,11 +1,12 @@
 import { useRef, useState, type ComponentProps } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Redirect, router } from 'expo-router';
 import { getDocumentAsync } from 'expo-document-picker';
 import { File } from 'expo-file-system';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Screen } from '@/components/Screen';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
 import {
@@ -77,6 +78,7 @@ export default function ImportPdfScreen() {
   const [page, setPage] = useState(0);
   const [edit, setEdit] = useState<{ item: ImportItem; description: string; date: string; amount: string } | null>(null);
   const [needsCheck, setNeedsCheck] = useState(false);
+  const [pendingChoices, setPendingChoices] = useState<ImportChoice[] | null>(null);
 
   async function run(label: string, operation: () => Promise<void>, fallback: string) {
     if (busyRef.current) return;
@@ -162,22 +164,29 @@ export default function ImportPdfScreen() {
 
   function confirm(choices: ImportChoice[]) {
     if (!draft) return;
-    const savedCount = choices.filter(choice => choice.decision === 'IMPORT').length;
-    Alert.alert('Confirmar importação?', `${savedCount} para importar, ${choices.length - savedCount} para ignorar.`, [
-      { text: 'Voltar à revisão', style: 'cancel' },
-      { text: 'Confirmar', onPress: () => void run('Confirmando importação…', async () => {
-        try {
-          const receipt = await authorizedRequest(token => confirmPdfImport(token, draft.id, choices), { replayOnUnauthorized: false });
-          accept({ ...draft, status: 'CONFIRMED', items: [], receipt });
-        } catch (failure) {
-          if (!(failure instanceof ApiError) || failure instanceof SessionRenewedError
-            || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
-            setNeedsCheck(true);
-          }
-          throw failure;
+    setPendingChoices(choices);
+  }
+
+  function cancelConfirm() {
+    setPendingChoices(null);
+  }
+
+  function acceptConfirm() {
+    const choices = pendingChoices;
+    setPendingChoices(null);
+    if (!draft || !choices) return;
+    void run('Confirmando importação…', async () => {
+      try {
+        const receipt = await authorizedRequest(token => confirmPdfImport(token, draft.id, choices), { replayOnUnauthorized: false });
+        accept({ ...draft, status: 'CONFIRMED', items: [], receipt });
+      } catch (failure) {
+        if (!(failure instanceof ApiError) || failure instanceof SessionRenewedError
+          || failure.status === 409 || failure.status === 408 || failure.status >= 500) {
+          setNeedsCheck(true);
         }
-      }, 'Confira o estado da importação antes de tentar confirmar de novo.') },
-    ]);
+        throw failure;
+      }
+    }, 'Confira o estado da importação antes de tentar confirmar de novo.');
   }
 
   function decide(item: ImportItem, decision: ImportDecision) {
@@ -299,6 +308,15 @@ export default function ImportPdfScreen() {
         </View>
       )}
       <View style={{ height: insets.bottom }} />
+      <ConfirmDialog
+        visible={pendingChoices !== null}
+        title="Confirmar importação?"
+        message={pendingChoices ? `${pendingChoices.filter(choice => choice.decision === 'IMPORT').length} para importar, ${pendingChoices.length - pendingChoices.filter(choice => choice.decision === 'IMPORT').length} para ignorar.` : ''}
+        confirmLabel="Confirmar"
+        cancelLabel="Voltar à revisão"
+        onConfirm={acceptConfirm}
+        onCancel={cancelConfirm}
+      />
     </Screen>
   );
 }
