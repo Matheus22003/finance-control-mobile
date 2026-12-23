@@ -4,6 +4,7 @@ import { router } from 'expo-router';
 
 import { Brand } from '@/components/Brand';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { ConflictDialog } from '@/components/ConflictDialog';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { addContribution, createGoal, createRecurring, deleteBudget, deleteExpense, deleteGoal, deleteIncome, deleteRecurring, getBudget, getCashFlowProjection, getGoals, getRecurring, getTransactions, isExpense, setBudget, updateRecurring, type CashFlowProjection, type Expense, type FinancialGoal, type Income, type MonthlyBudget, type RecurringTransaction } from '@/core/api/finance-api';
@@ -12,8 +13,8 @@ import { formatMonth, localDate, localMonth, shiftMonth } from '@/core/finance/m
 import { isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
-import type { OfflineItem } from '@/core/offline/types';
-import { buildFinanceRows, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
+import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
+import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -21,6 +22,7 @@ const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 /** Identifica uma falha nova do mesmo item (o contador sobe a cada nova rodada que falha). */
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;
+type ConflictTarget = { itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict };
 /**
  * Depois que o servidor confirma a remoção, a linha tocada ainda ocupa o lugar por este tempo,
  * como um espaço inerte "Removido", antes de a lista refletir a saída. É o que impede os toques
@@ -70,6 +72,9 @@ export default function Finances() {
   /** Remoções já vistas na fila: se o item some sem ter falhado, a remoção foi confirmada. */
   const trackedDeletes = useRef(new Map<string, { status: OfflineItem['status']; row: FinanceRow; index: number }>());
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
+  const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
+  const itemsRef = useRef(offline.items);
+  itemsRef.current = offline.items;
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
 
@@ -155,20 +160,48 @@ export default function Finances() {
   const removalQueued = offline.items.some(item => item.op === 'delete' && (item.status === 'pending' || item.status === 'sending'));
   const busy = removingIds.size > 0 || settlingIds.size > 0 || removalQueued;
 
-  // Avisa uma vez quando uma remoção da fila termina em "não sincronizou". O que já estava
+  // Avisa uma vez quando uma operação da fila termina em "não sincronizou". O que já estava
   // falhando quando a tela abriu não dispara aviso de novo: fica nas Pendências e no selo.
+  // Conflito não vira alerta: abre direto a comparação "neste celular x no servidor".
   useEffect(() => {
-    const failedDeletes = offline.items.filter(item => item.op === 'delete' && item.status === 'failed');
+    const failed = offline.items.filter(item => item.status === 'failed' && item.errorKind !== 'conflict');
+    const conflicts = offline.items.filter(item => isConflictItem(item));
     if (announcedFailures.current === null) {
       if (!offline.items.length) return;
-      announcedFailures.current = new Set(failedDeletes.map(failureKey));
+      announcedFailures.current = new Set([...failed, ...conflicts].map(failureKey));
       return;
     }
-    const fresh = failedDeletes.filter(item => !announcedFailures.current!.has(failureKey(item)));
+    for (const item of conflicts) {
+      if (announcedFailures.current.has(failureKey(item))) continue;
+      announcedFailures.current.add(failureKey(item));
+      const conflict = item.conflict!;
+      if (!conflictTarget) setConflictTarget({ itemId: item.id, operation: item.op === 'delete' ? 'remove' : 'edit', conflict });
+      return;
+    }
+    const fresh = failed.filter(item => !announcedFailures.current!.has(failureKey(item)));
     if (!fresh.length) return;
     for (const item of fresh) announcedFailures.current.add(failureKey(item));
-    Alert.alert('Não foi possível remover o lançamento', fresh[0]!.error ?? 'O lançamento continua na sua lista. Verifique a conexão e tente novamente.');
-  }, [offline.items]);
+    const first = fresh[0]!;
+    Alert.alert(
+      first.op === 'delete' ? 'Não foi possível remover o lançamento' : first.op === 'update' ? 'Não foi possível salvar a alteração' : 'Não foi possível sincronizar o lançamento',
+      first.error ?? (first.op === 'delete' ? 'O lançamento continua na sua lista. Verifique a conexão e tente novamente.' : 'A operação continua guardada neste aparelho. Verifique a conexão e tente novamente.'),
+    );
+  }, [offline.items, conflictTarget]);
+
+  async function resolveConflict(choice: ConflictChoice) {
+    if (!conflictTarget) return;
+    const target = conflictTarget;
+    const result = await offline.resolveConflict(target.itemId, choice);
+    if (result === 'failed') {
+      const updated = itemsRef.current.find(item => item.id === target.itemId);
+      if (updated && isConflictItem(updated)) {
+        setConflictTarget({ itemId: updated.id, operation: updated.op === 'delete' ? 'remove' : 'edit', conflict: updated.conflict });
+      }
+      return;
+    }
+    setConflictTarget(null);
+    void load();
+  }
 
   // Remoção que estava na fila e sumiu sem falhar foi confirmada pelo servidor (ou a criação local
   // foi cancelada): a linha vira o espaço inerte "Removido" no lugar original por 3 s. Roda como
@@ -277,15 +310,15 @@ export default function Finances() {
     {offline.items.length > 0 ? <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
       <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({offline.items.length})</Text>
       <Text style={[s.muted, { color: colors.textMuted }]}>{offline.online ? 'Estes lançamentos serão enviados ao servidor em instantes.' : 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.'}</Text>
-      {offline.items.map(item => { const failed = item.status === 'failed'; return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
-        <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{offlineStatusLabel[item.status]}</Text></View></View>
+      {offline.items.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
+        <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
         {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}
-        {failed ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Tentar de novo: ${pendingTitle(item)}`} onPress={() => void offline.retry(item.id)} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`Descartar: ${pendingTitle(item)}`} onPress={() => setDiscardTarget(item)} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.surface }]}><Text style={[s.pendingButtonText, { color: colors.text }]}>Descartar</Text></Pressable></View> : null}
+        {conflicted ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Resolver conflito: ${pendingTitle(item)}`} onPress={() => setConflictTarget({ itemId: item.id, operation: item.op === 'delete' ? 'remove' : 'edit', conflict: item.conflict! })} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Resolver conflito</Text></Pressable></View> : failed ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Tentar de novo: ${pendingTitle(item)}`} onPress={() => void offline.retry(item.id)} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`Descartar: ${pendingTitle(item)}`} onPress={() => setDiscardTarget(item)} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.surface }]}><Text style={[s.pendingButtonText, { color: colors.text }]}>Descartar</Text></Pressable></View> : null}
       </View>; })}
     </View> : null}
     <View style={[s.hero, { backgroundColor: colors.primary }]}><Text style={[s.heroLabel, { color: colors.onPrimary }]}>Despesas registradas no mês</Text><Text style={[s.heroValue, { color: colors.onPrimary }]}>{money(expenseTotal)}</Text><View style={s.monthRow}><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, -1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>‹</Text></Pressable><Text style={[s.monthLabel, { color: colors.onPrimary }]}>{formatMonth(selectedMonth)}</Text><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, 1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>›</Text></Pressable></View></View>
     <Pressable accessibilityRole="button" onPress={() => router.push('/import-pdf')} style={[s.cta, { backgroundColor: colors.primarySoft }]}><Text style={[s.ctaText, { color: colors.text }]}>Importar PDF</Text></Pressable>
-    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{displayRows.length ? displayRows.map(row => { const entry = row.entry; const expense = row.resource === 'expense'; const settled = row.settled === true; const failed = !settled && row.badge?.status === 'failed'; const tapped = !settled && removingIds.has(row.id); const badge = tapped ? { status: 'sending' as const, label: 'Removendo…' } : row.badge; const dimmed = tapped || (row.item?.op === 'delete' && row.item.status === 'sending'); if (settled) return <View key={row.key} style={[s.budgetRow, s.settledRow]}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.textMuted }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text><View style={[s.badge, s.badgeInline, { borderColor: colors.border, backgroundColor: colors.surfaceMuted }]}><Text style={[s.badgeText, { color: colors.textMuted }]}>Removido</Text></View></View><Text style={[s.amount, { color: colors.textMuted }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text></View>; const canEdit = !failed && !row.local && !row.item; const canRemove = !failed && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending'); return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: dimmed ? colors.textMuted : colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: dimmed ? colors.textMuted : expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={tapped ? `Removendo ${entry.description}` : `Remover ${entry.description}`} accessibilityState={{ disabled: busy }} disabled={busy} hitSlop={8} onPress={() => void removeEntry(row)}><Text style={[s.remove, { color: tapped ? colors.textMuted : colors.danger }, busy && s.removeDisabled]}>Remover</Text></Pressable> : null}</View>; }) : <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text>}</View>
+    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{displayRows.length ? displayRows.map(row => { const entry = row.entry; const expense = row.resource === 'expense'; const settled = row.settled === true; const failed = !settled && row.badge?.status === 'failed'; const tapped = !settled && removingIds.has(row.id); const badge = tapped ? { status: 'sending' as const, label: 'Removendo…' } : row.badge; const dimmed = tapped || (row.item?.op === 'delete' && row.item.status === 'sending'); if (settled) return <View key={row.key} style={[s.budgetRow, s.settledRow]}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.textMuted }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text><View style={[s.badge, s.badgeInline, { borderColor: colors.border, backgroundColor: colors.surfaceMuted }]}><Text style={[s.badgeText, { color: colors.textMuted }]}>Removido</Text></View></View><Text style={[s.amount, { color: colors.textMuted }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text></View>; const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending')); const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending'); return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: dimmed ? colors.textMuted : colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: dimmed ? colors.textMuted : expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={tapped ? `Removendo ${entry.description}` : `Remover ${entry.description}`} accessibilityState={{ disabled: busy }} disabled={busy} hitSlop={8} onPress={() => void removeEntry(row)}><Text style={[s.remove, { color: tapped ? colors.textMuted : colors.danger }, busy && s.removeDisabled]}>Remover</Text></Pressable> : null}</View>; }) : <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text>}</View>
 
     <SectionTitle title="Orçamento mensal" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[s.summary, { color: colors.text }]}>{budget ? `${money(budget.totalSpent)} gastos de ${money(budget.totalPlanned)}` : 'Nenhum orçamento definido'}</Text>{budget?.categories.map(item => <View key={item.category} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.spent)} / {money(item.planned)}</Text></View><Text style={[s.percent, { color: Number(item.usagePercentage) >= 100 ? colors.danger : colors.primary }]}>{Math.round(Number(item.usagePercentage))}%</Text><Pressable onPress={() => void deleteCategoryBudget(item.category)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Text style={[s.label, { color: colors.textMuted }]}>Definir limite por categoria</Text><View style={s.inline}>{<SelectChips values={categories} selected={budgetCategory} onSelect={setBudgetCategory} colors={colors} />}<TextInput value={budgetAmount} onChangeText={setBudgetAmount} keyboardType="decimal-pad" placeholder="0,00" placeholderTextColor={colors.textMuted} style={[s.smallInput, { color: colors.text, borderColor: colors.border }]} /></View><Button label="Salvar orçamento" onPress={() => void saveBudget()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Metas financeiras" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{goals.map(goal => <View key={goal.id} style={s.goal}><View style={s.inline}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{goal.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(goal.currentAmount)} de {money(goal.targetAmount)} · {Math.round(Number(goal.progressPercentage))}%</Text></View><Pressable onPress={() => void contribute(goal)}><Text style={[s.link, { color: colors.primary }]}>Aportar</Text></Pressable><Pressable onPress={() => void removeGoal(goal)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View><View style={[s.progress, { backgroundColor: colors.surfaceMuted }]}><View style={[s.progressFill, { backgroundColor: colors.primary, width: `${Math.min(100, Number(goal.progressPercentage))}%` }]} /></View></View>)}<Field placeholder="Nome da meta" value={goalName} onChangeText={setGoalName} colors={colors} /><Field placeholder="Valor alvo" value={goalAmount} onChangeText={setGoalAmount} keyboardType="decimal-pad" colors={colors} /><Button label="Criar meta" onPress={() => void saveGoal()} colors={colors} disabled={saving} /></View>
@@ -294,12 +327,23 @@ export default function Finances() {
     <Pressable onPress={() => router.push('/create')} style={[s.cta, { backgroundColor: colors.primary }]}><Text style={s.ctaText}>+ Adicionar lançamento</Text></Pressable>
     <ConfirmDialog
       visible={discardTarget !== null}
-      title={discardTarget?.op === 'create' ? 'Descartar lançamento?' : 'Descartar remoção?'}
-      message={discardTarget?.op === 'create' ? 'Ele ainda não foi enviado ao servidor e será apagado deste aparelho.' : 'O lançamento continua na sua lista e não será removido.'}
+      title={discardTarget?.op === 'create' ? 'Descartar lançamento?' : discardTarget?.op === 'update' ? 'Descartar alteração?' : 'Descartar remoção?'}
+      message={discardTarget?.op === 'create'
+        ? 'Ele ainda não foi enviado ao servidor e será apagado deste aparelho.'
+        : discardTarget?.op === 'update'
+          ? 'A versão do servidor continua valendo e a alteração feita neste celular será perdida.'
+          : 'O lançamento continua na sua lista e não será removido.'}
       confirmLabel="Descartar"
       cancelLabel="Voltar"
       onConfirm={() => { const target = discardTarget; setDiscardTarget(null); if (target) void offline.discard(target.id); }}
       onCancel={() => setDiscardTarget(null)}
+    />
+    <ConflictDialog
+      visible={conflictTarget !== null}
+      operation={conflictTarget?.operation ?? 'edit'}
+      conflict={conflictTarget?.conflict ?? null}
+      onChoose={resolveConflict}
+      onClose={() => setConflictTarget(null)}
     />
   </Screen>;
 }

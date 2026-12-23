@@ -22,6 +22,7 @@ const testState = vi.hoisted(() => ({
     removeEntry: vi.fn(),
     retry: vi.fn(),
     discard: vi.fn(),
+    resolveConflict: vi.fn(),
   },
 }));
 
@@ -82,6 +83,8 @@ vi.mock('@/core/offline/context', async () => {
         online: snapshot.online,
         hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
         submitCreate: async () => 'sent',
+        submitUpdate: async () => ({ status: 'sent' }),
+        resolveConflict: (...args: unknown[]) => testState.offline.resolveConflict(...args),
         removeEntry: (...args: unknown[]) => testState.offline.removeEntry(...args),
         retry: (id: string) => testState.offline.retry(id),
         discard: (id: string) => testState.offline.discard(id),
@@ -1134,6 +1137,7 @@ describe('finances list with the offline queue', () => {
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
     testState.offline.discard.mockReset();
+    testState.offline.resolveConflict.mockReset();
     installServer();
   });
 
@@ -1393,9 +1397,11 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain('aguardando sincronizar');
     expect(text).toContain(money(25));
     expect(text).toContain(money(158.45));
-    // Item ainda local não abre edição pelo fluxo online, mas pode ser removido (cancela sem enviar).
-    expect(pressables(root, 'Editar Padaria ficticia')).toHaveLength(0);
+    // Item ainda local pode ser editado (a edição fica no próprio item) e removido sem enviar nada.
+    expect(pressables(root, 'Editar Padaria ficticia')).toHaveLength(1);
     expect(pressables(root, 'Remover Padaria ficticia')).toHaveLength(1);
+    await tap(root, 'Editar Padaria ficticia');
+    expect(testState.push).toHaveBeenCalledWith({ pathname: '/transaction-edit', params: { id: 'local:1', kind: 'expense' } });
     expect(text).toContain('Pendências (1)');
     expect(text).toContain('Despesa · R$ 25,00 · ' + `${localMonth()}-24`);
   });
@@ -1489,5 +1495,192 @@ describe('finances list with the offline queue', () => {
     await renderScreen();
     await act(async () => { await flushMicrotasks(); });
     expect(testState.alert).toHaveBeenCalledWith('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
+  });
+
+  describe('edit conflicts', () => {
+    const conflict = {
+      itemId: 'update:1',
+      local: { description: 'Mercado editado no celular', amount: 150, transactionDate: '2026-12-24', category: 'FOOD' },
+      server: { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24', category: 'FOOD' },
+      serverUpdatedAt: '2026-12-24T12:30:00Z',
+    };
+    const conflictedEdit: OfflineItem = {
+      op: 'update', id: 'update:1', resource: 'expense', serverId: 'expense-1', expectedUpdatedAt: '2026-12-24T10:00:00Z',
+      payload: { description: 'Mercado editado no celular', amount: 150, transactionDate: '2026-12-24', category: 'FOOD' },
+      status: 'failed', attempts: 1, errorKind: 'conflict', conflict,
+      error: 'Este lançamento mudou em outro aparelho. Escolha qual versão manter.', createdAt: '2026-12-24T12:00:00Z',
+    };
+
+    it('shows the server version with a conflict badge and no Editar/Remover on the row, keeping the entry in the total', async () => {
+      setOffline({ items: [conflictedEdit] });
+      const root = await renderScreen();
+      const text = getAllText(root);
+      const listSection = text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+
+      expect(text).toContain('Pendências (1)');
+      expect(text).toContain('conflito');
+      expect(text).toContain('Alteração: Mercado editado no celular');
+      expect(listSection).toContain('Mercado ficticio');
+      expect(listSection).not.toContain('Mercado editado no celular');
+      expect(text).toContain(money(133.45));
+      expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
+      expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
+      expect(pressables(root, 'Resolver conflito: Alteração: Mercado editado no celular')).toHaveLength(1);
+      expect(pressables(root, 'Tentar de novo: Alteração: Mercado editado no celular')).toHaveLength(0);
+      // Conflito já existente ao abrir não dispara alerta nem diálogo por cima da lista.
+      expect(testState.alert).not.toHaveBeenCalled();
+      expect(text).not.toContain('Alteração em conflito');
+    });
+
+    it('opens the side-by-side comparison from Pendencias and resolves with the phone version', async () => {
+      testState.offline.resolveConflict.mockResolvedValue('sent');
+      setOffline({ items: [conflictedEdit] });
+      const root = await renderScreen();
+
+      await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
+      let text = getAllText(root);
+      expect(text).toContain('Alteração em conflito');
+      expect(text).toContain('Neste celular');
+      expect(text).toContain('No servidor');
+      expect(text).toContain('Mercado editado no celular');
+      expect(text).toContain('Mercado ficticio');
+      expect(text).toContain(money(150));
+      expect(text).toContain(money(123.45));
+      expect(pressables(root, 'Manter o do celular')).toHaveLength(1);
+      expect(pressables(root, 'Manter os dois')).toHaveLength(1);
+      expect(pressables(root, 'Ficar com o do servidor')).toHaveLength(1);
+
+      await press(root, 'Manter o do celular');
+      expect(testState.offline.resolveConflict).toHaveBeenCalledWith('update:1', { type: 'use-local' });
+      // O item sai das Pendências assim que a fila confirma e a lista recarrega do servidor.
+      await act(async () => {
+        setOffline({ items: [] });
+        await flushMicrotasks();
+      });
+      text = getAllText(root);
+      expect(text).not.toContain('Alteração em conflito');
+      expect(text).not.toContain('Pendências');
+    });
+
+    it('resolves with the server version or keeping both', async () => {
+      testState.offline.resolveConflict.mockResolvedValue('discarded');
+      setOffline({ items: [conflictedEdit] });
+      const root = await renderScreen();
+
+      await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
+      await press(root, 'Ficar com o do servidor');
+      expect(testState.offline.resolveConflict).toHaveBeenLastCalledWith('update:1', { type: 'use-server' });
+
+      await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
+      await press(root, 'Manter os dois');
+      expect(testState.offline.resolveConflict).toHaveBeenLastCalledWith('update:1', { type: 'keep-both' });
+    });
+
+    it('keeps the comparison open with the error when the choice cannot be applied now', async () => {
+      testState.offline.resolveConflict.mockRejectedValue(new Error('Não foi possível salvar agora. Tente novamente.'));
+      setOffline({ items: [conflictedEdit] });
+      const root = await renderScreen();
+
+      await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
+      await press(root, 'Manter o do celular');
+      const text = getAllText(root);
+      expect(text).toContain('Alteração em conflito');
+      expect(text).toContain('Não foi possível salvar agora. Tente novamente.');
+    });
+
+    it('opens the comparison by itself when an edit that was pending becomes a conflict while the screen is open', async () => {
+      const pendingEdit: OfflineItem = {
+        op: 'update', id: 'update:1', resource: 'expense', serverId: 'expense-1', expectedUpdatedAt: '2026-12-24T10:00:00Z',
+        payload: { description: 'Mercado editado no celular', amount: 150, transactionDate: '2026-12-24', category: 'FOOD' },
+        status: 'pending', attempts: 0, createdAt: '2026-12-24T12:00:00Z',
+      };
+      setOffline({ items: [pendingEdit] });
+      const root = await renderScreen();
+      expect(getAllText(root)).not.toContain('Alteração em conflito');
+
+      await act(async () => {
+        setOffline({ items: [conflictedEdit] });
+        await flushMicrotasks();
+      });
+      const text = getAllText(root);
+      expect(text).toContain('Alteração em conflito');
+      expect(text).toContain('Mercado editado no celular');
+      expect(text).toContain('Mercado ficticio');
+      // Não usa Alert para conflito.
+      expect(testState.alert).not.toHaveBeenCalled();
+    });
+
+    it('shows a removal conflict with the two options to remove anyway or keep the server version', async () => {
+      const removalConflict: OfflineItem = {
+        op: 'delete', id: 'delete:3', resource: 'expense', serverId: 'expense-1', expectedUpdatedAt: '2026-12-24T10:00:00Z',
+        summary: { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24' },
+        status: 'failed', attempts: 1, errorKind: 'conflict',
+        conflict: { itemId: 'delete:3', local: { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24' }, server: { description: 'Mercado do servidor', amount: 200, transactionDate: '2026-12-22', category: 'OTHER' }, serverUpdatedAt: '2026-12-24T13:00:00Z' },
+        error: 'Este lançamento mudou em outro aparelho.', createdAt: '2026-12-24T12:00:00Z',
+      };
+      testState.offline.resolveConflict.mockResolvedValue('sent');
+      setOffline({ items: [removalConflict] });
+      const root = await renderScreen();
+
+      const text = getAllText(root);
+      expect(text).toContain('conflito');
+      expect(text).toContain('Remover: Mercado ficticio');
+      expect(text).not.toContain('Tentar de novo: Remover: Mercado ficticio');
+      expect(text).not.toContain('Descartar: Remover: Mercado ficticio');
+
+      await press(root, 'Resolver conflito: Remover: Mercado ficticio');
+      const dialogText = getAllText(root);
+      expect(dialogText).toContain('Remoção em conflito');
+      expect(dialogText).toContain('Você quer remover');
+      expect(dialogText).toContain('No servidor');
+      expect(dialogText).toContain('Mercado do servidor');
+      expect(dialogText).toContain(money(200));
+      expect(pressables(root, 'Remover mesmo assim')).toHaveLength(1);
+      expect(pressables(root, 'Manter o do servidor')).toHaveLength(1);
+      expect(pressables(root, 'Manter o do celular')).toHaveLength(0);
+
+      await press(root, 'Remover mesmo assim');
+      expect(testState.offline.resolveConflict).toHaveBeenCalledWith('delete:3', { type: 'use-local' });
+    });
+
+    it('shows a pending edit of a server entry with the new content and the badge, including in the month total', async () => {
+      const pendingEdit: OfflineItem = {
+        op: 'update', id: 'update:2', resource: 'expense', serverId: 'expense-1', expectedUpdatedAt: '2026-12-24T10:00:00Z',
+        payload: { description: 'Mercado corrigido', amount: 200, transactionDate: '2026-12-24', category: 'FOOD' },
+        status: 'pending', attempts: 0, createdAt: '2026-12-24T12:00:00Z',
+      };
+      setOffline({ items: [pendingEdit] });
+      const root = await renderScreen();
+      const text = getAllText(root);
+      const listSection = text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+
+      expect(text).toContain('Pendências (1)');
+      expect(text).toContain('Alteração: Mercado corrigido');
+      expect(text).toContain('aguardando sincronizar');
+      expect(listSection).toContain('Mercado corrigido');
+      expect(listSection).not.toContain('Mercado ficticio');
+      expect(text).toContain(money(210));
+      expect(pressables(root, 'Editar Mercado corrigido')).toHaveLength(1);
+      expect(pressables(root, 'Remover Mercado corrigido')).toHaveLength(1);
+    });
+
+    it('offers Descartar for an edit that failed for good, explaining that the server version stays', async () => {
+      const failedEdit: OfflineItem = {
+        op: 'update', id: 'update:4', resource: 'expense', serverId: 'expense-1', expectedUpdatedAt: '2026-12-24T10:00:00Z',
+        payload: { description: 'Mercado recusado', amount: 99, transactionDate: '2026-12-24', category: 'FOOD' },
+        status: 'failed', attempts: 4, errorKind: 'retryable', error: 'O servidor recusou a alteração. Toque em Tentar de novo ou Descartar.', createdAt: '2026-12-24T12:00:00Z',
+      };
+      testState.offline.discard.mockResolvedValue(undefined);
+      setOffline({ items: [failedEdit] });
+      const root = await renderScreen();
+
+      expect(pressables(root, 'Tentar de novo: Alteração: Mercado recusado')).toHaveLength(1);
+      await press(root, 'Descartar: Alteração: Mercado recusado');
+      expect(getAllText(root)).toContain('Descartar alteração?');
+      expect(getAllText(root)).toContain('A versão do servidor continua valendo e a alteração feita neste celular será perdida.');
+      const confirm = pressables(root, 'Descartar').filter(node => node.props.accessibilityLabel === 'Descartar');
+      await act(async () => { confirm[0]!.props.onPress?.(); await flushMicrotasks(); });
+      expect(testState.offline.discard).toHaveBeenCalledWith('update:4');
+    });
   });
 });
