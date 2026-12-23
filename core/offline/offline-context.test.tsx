@@ -1,0 +1,355 @@
+import { act, createElement, type ReactNode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRoot, type Root, type TestInstance } from 'test-renderer';
+
+type AppStateStatus = 'active' | 'background' | 'inactive';
+
+const testState = vi.hoisted(() => ({
+  user: { id: 'user-a', displayName: 'Pessoa Ficticia', email: 'ficticia@example.invalid' } as { id: string; displayName: string; email: string } | null,
+  accessToken: 'token-a' as string | null,
+  isRestoring: false,
+  appStateListeners: new Set<(next: AppStateStatus) => void>(),
+  networkListeners: new Set<(event: { isConnected?: boolean; isInternetReachable?: boolean }) => void>(),
+  notifyRefreshHint: vi.fn(),
+}));
+
+vi.mock('react-native', () => ({
+  AppState: {
+    addEventListener: (event: string, listener: (state: AppStateStatus) => void) => {
+      if (event === 'change') testState.appStateListeners.add(listener);
+      return { remove: () => testState.appStateListeners.delete(listener) };
+    },
+  },
+}));
+
+vi.mock('expo-network', () => ({
+  addNetworkStateListener: (listener: (event: { isConnected?: boolean; isInternetReachable?: boolean }) => void) => {
+    testState.networkListeners.add(listener);
+    return { remove: () => testState.networkListeners.delete(listener) };
+  },
+  getNetworkStateAsync: async () => ({ isConnected: true, isInternetReachable: true }),
+}));
+
+vi.mock('expo-file-system', () => ({
+  Directory: class {},
+  File: class {},
+  Paths: { document: '/documentos' },
+}));
+
+vi.mock('@/core/auth/auth-context', () => ({
+  useAuth: () => ({
+    user: testState.user,
+    accessToken: testState.accessToken,
+    isRestoring: testState.isRestoring,
+    authorizedRequest: async <T,>(operation: (token: string) => Promise<T>) => operation(testState.accessToken ?? 'sem-token'),
+    signOut: vi.fn(),
+  }),
+}));
+
+vi.mock('@/core/refresh/refresh-context', () => ({
+  useNotifyRefreshHint: () => testState.notifyRefreshHint,
+}));
+
+import { useOffline, type OfflineContextValue } from './context';
+import { createMemoryStorage, type OfflineApi } from './controller';
+import { OfflineProvider } from './offline-context';
+import type { OfflineQueue } from './types';
+import { ApiError } from '@/core/api/request';
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+const roots: Root[] = [];
+let latest: OfflineContextValue | null = null;
+
+function Probe() {
+  latest = useOffline();
+  return createElement('Text', null, `items:${latest.items.map(item => `${item.op}:${item.status}`).join(',') || 'none'}|online:${latest.online}|pending:${latest.hasPending}`);
+}
+(Probe as unknown as { displayName?: string }).displayName = 'Probe';
+
+async function flush(ticks = 20) {
+  for (let index = 0; index < ticks; index += 1) await Promise.resolve();
+}
+
+function textOf(root: Root): string {
+  const content = (instance: TestInstance): string => instance.children.map(child => (typeof child === 'string' ? child : content(child))).join('');
+  return root.container.queryAll(instance => instance.type === 'Text', { includeSelf: true }).map(content).join(' | ');
+}
+
+function makeApi() {
+  const calls: string[] = [];
+  const api: OfflineApi = {
+    createExpense: vi.fn(async (_token: string, payload, key) => { calls.push(`POST expense ${payload.description} ${key}`); return { id: 'srv-1' }; }),
+    createIncome: vi.fn(async (_token: string, payload, key) => { calls.push(`POST income ${payload.description} ${key}`); return { id: 'srv-2' }; }),
+    deleteExpense: vi.fn(async (_token: string, id, expected) => { calls.push(`DELETE expense ${id} ${expected ?? ''}`); return undefined; }),
+    deleteIncome: vi.fn(async (_token: string, id) => { calls.push(`DELETE income ${id}`); return undefined; }),
+  };
+  return { api, calls };
+}
+
+const expensePayload = { description: 'Cafe ficticio', amount: 12.5, transactionDate: '2026-12-24', category: 'FOOD' };
+
+const queuedExpense: OfflineQueue = {
+  version: 1,
+  items: [{
+    op: 'create', id: 'local:a1', resource: 'expense', payload: expensePayload, idempotencyKey: 'chave-a1',
+    status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z',
+  }],
+};
+
+async function renderProvider(storage = createMemoryStorage(), apiBundle = makeApi(), checkOnlineImpl: () => Promise<boolean> = vi.fn(async () => true)) {
+  const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+  await act(async () => {
+    root.render(<OfflineProvider storage={storage} apiImpl={apiBundle.api} checkOnlineImpl={checkOnlineImpl}><Probe /></OfflineProvider>);
+    await flush();
+  });
+  roots.push(root);
+  return { root, api: apiBundle, checkOnlineImpl };
+}
+
+describe('OfflineProvider', () => {
+  beforeEach(() => {
+    testState.user = { id: 'user-a', displayName: 'Pessoa Ficticia', email: 'ficticia@example.invalid' };
+    testState.accessToken = 'token-a';
+    testState.isRestoring = false;
+    testState.appStateListeners.clear();
+    testState.networkListeners.clear();
+    testState.notifyRefreshHint.mockReset();
+    latest = null;
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => { root.unmount(); await flush(4); });
+    }
+  });
+
+  it('loads the account queue on sign-in, shows it and sends it in order when online', async () => {
+    const storage = createMemoryStorage({ 'user-a': queuedExpense });
+    const { root, api } = await renderProvider(storage);
+    await act(async () => { await flush(); });
+
+    // A fila carregada é enviada sozinha assim que o provedor assume a conta.
+    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+    expect(textOf(root)).toBe('items:none|online:true|pending:false');
+    expect(testState.notifyRefreshHint).toHaveBeenCalledOnce();
+    expect(storage.data['user-a']!.items).toEqual([]);
+  });
+
+  it('keeps the queue pending when the real connectivity check fails and syncs when the network returns', async () => {
+    const storage = createMemoryStorage({ 'user-a': queuedExpense });
+    let online = false;
+    const checkOnlineImpl = vi.fn(async () => online);
+    const { root, api } = await renderProvider(storage, makeApi(), checkOnlineImpl);
+    await act(async () => { await flush(); });
+
+    expect(api.calls).toEqual([]);
+    expect(textOf(root)).toContain('items:create:pending|online:false|pending:true');
+
+    online = true;
+    await act(async () => {
+      for (const listener of testState.networkListeners) listener({ isConnected: true, isInternetReachable: true });
+      await flush();
+    });
+
+    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+    expect(textOf(root)).toContain('items:none|online:true|pending:false');
+  });
+
+  it('syncs again when the app returns to the foreground', async () => {
+    const storage = createMemoryStorage({ 'user-a': queuedExpense });
+    let online = false;
+    const checkOnlineImpl = vi.fn(async () => online);
+    const { api } = await renderProvider(storage, makeApi(), checkOnlineImpl);
+    await act(async () => { await flush(); });
+    expect(api.calls).toEqual([]);
+
+    online = true;
+    await act(async () => {
+      for (const listener of testState.appStateListeners) listener('active');
+      await flush();
+    });
+    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+  });
+
+  it('submits a new transaction through the queue: sent when online, queued when offline', async () => {
+    const storage = createMemoryStorage();
+    const bundle = makeApi();
+    let online = true;
+    const { root } = await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+
+    let result: string | undefined;
+    await act(async () => {
+      result = await latest!.submitCreate('expense', expensePayload);
+      await flush();
+    });
+    expect(result).toBe('sent');
+    expect(bundle.calls).toHaveLength(1);
+    expect(textOf(root)).toContain('items:none');
+
+    online = false;
+    await act(async () => { await latest!.syncNow(); await flush(); });
+    await act(async () => {
+      result = await latest!.submitCreate('income', { description: 'Freela ficticio', amount: 300, transactionDate: '2026-12-24' });
+      await flush();
+    });
+    expect(result).toBe('queued');
+    expect(bundle.calls).toHaveLength(1);
+    expect(textOf(root)).toContain('items:create:pending|online:false|pending:true');
+    expect(storage.data['user-a']!.items).toHaveLength(1);
+    expect(storage.data['user-a']!.items[0]).toMatchObject({ op: 'create', resource: 'income', idempotencyKey: expect.any(String) });
+    expect(storage.data['user-a']!.items[0]!.id).toMatch(/^local:/);
+  });
+
+  it('removes a local item by fusion, without calling the server, and queues removal of server items', async () => {
+    const storage = createMemoryStorage();
+    const bundle = makeApi();
+    let online = false;
+    const { root } = await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+
+    await act(async () => {
+      await latest!.submitCreate('expense', expensePayload);
+      await flush();
+    });
+    const localId = latest!.items[0]!.id;
+    let removal: string | undefined;
+    await act(async () => {
+      removal = await latest!.removeEntry('expense', localId, { description: 'Cafe ficticio', amount: 12.5, transactionDate: '2026-12-24' });
+      await flush();
+    });
+    expect(removal).toBe('cancelled');
+    expect(latest!.items).toEqual([]);
+    expect(bundle.calls).toEqual([]);
+
+    await act(async () => {
+      removal = await latest!.removeEntry('expense', 'srv-9', { description: 'Mercado ficticio', amount: 50, transactionDate: '2026-12-01' }, '2026-12-01T10:00:00Z');
+      await flush();
+    });
+    expect(removal).toBe('queued');
+    expect(textOf(root)).toContain('items:delete:pending');
+
+    online = true;
+    await act(async () => { await latest!.syncNow(); await flush(); });
+    expect(bundle.calls).toEqual(['DELETE expense srv-9 2026-12-01T10:00:00Z']);
+    expect(latest!.items).toEqual([]);
+  });
+
+  it('retries and discards failed items on request', async () => {
+    const storage = createMemoryStorage();
+    const bundle = makeApi();
+    let online = true;
+    const { root } = await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+
+    (bundle.api.createExpense as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new ApiError('O valor precisa ser maior que zero.', 422));
+    let error: unknown;
+    await act(async () => {
+      try {
+        await latest!.submitCreate('expense', expensePayload);
+      } catch (caught) {
+        error = caught;
+      }
+      await flush();
+    });
+    // Erro de validação do servidor falha na hora: não fica na fila e a mensagem chega à tela.
+    expect((error as Error).message).toBe('O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.');
+    expect(latest!.items).toEqual([]);
+
+    // Falha temporária esgota as tentativas e deixa o item como "não sincronizou".
+    vi.useFakeTimers();
+    try {
+      (bundle.api.createExpense as ReturnType<typeof vi.fn>).mockRejectedValue(new ApiError('indisponivel', 503));
+      await act(async () => {
+        await latest!.submitCreate('expense', expensePayload);
+        await flush();
+      });
+      expect(textOf(root)).toContain('items:create:pending');
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); await flush(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(8000); await flush(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30000); await flush(); });
+      expect(textOf(root)).toContain('items:create:failed');
+      const failed = latest!.items[0]!;
+      expect(failed.error).toContain('servidor');
+
+      (bundle.api.createExpense as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'srv-ok' });
+      await act(async () => { await latest!.retry(failed.id); await flush(); });
+      expect(latest!.items).toEqual([]);
+
+      // Descarte de um item que falhou de novo.
+      (bundle.api.createExpense as ReturnType<typeof vi.fn>).mockRejectedValue(new ApiError('Valor invalido', 400));
+      await act(async () => { await latest!.syncNow(); await flush(); });
+      await act(async () => {
+        await latest!.submitCreate('income', { description: 'Entrada ficticia', amount: 10, transactionDate: '2026-12-24' });
+        await flush();
+      });
+      expect(latest!.items).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps queues isolated per account and follows the signed-in user', async () => {
+    const storage = createMemoryStorage({
+      'user-a': queuedExpense,
+      'user-b': {
+        version: 1,
+        items: [{
+          op: 'create', id: 'local:b1', resource: 'income',
+          payload: { description: 'Receita da conta B', amount: 77, transactionDate: '2026-12-24' },
+          idempotencyKey: 'chave-b1', status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z',
+        }],
+      },
+    });
+    let online = false;
+    const bundle = makeApi();
+    const { root } = await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+    expect(textOf(root)).toContain('items:create:pending');
+
+    testState.user = { id: 'user-b', displayName: 'Outra Pessoa', email: 'outra@example.invalid' };
+    testState.accessToken = 'token-b';
+    await act(async () => {
+      root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => online}><Probe /></OfflineProvider>);
+      await flush();
+    });
+    // O item visível agora é o da conta B (ainda não enviado).
+    expect(latest!.items[0]).toMatchObject({ id: 'local:b1', resource: 'income' });
+
+    online = true;
+    await act(async () => { await latest!.syncNow(); await flush(); });
+    expect(bundle.calls).toEqual(['POST income Receita da conta B chave-b1']);
+    expect(bundle.api.createExpense).not.toHaveBeenCalled();
+
+    // Sair não apaga a fila da conta A no disco; ela volta ao entrar de novo.
+    testState.user = null;
+    testState.accessToken = null;
+    await act(async () => {
+      root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => online}><Probe /></OfflineProvider>);
+      await flush();
+    });
+    expect(latest!.items).toEqual([]);
+    expect(storage.data['user-a']!.items).toHaveLength(1);
+
+    testState.user = { id: 'user-a', displayName: 'Pessoa Ficticia', email: 'ficticia@example.invalid' };
+    testState.accessToken = 'token-a';
+    await act(async () => {
+      root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => online}><Probe /></OfflineProvider>);
+      await flush();
+    });
+    expect(bundle.calls).toEqual(['POST income Receita da conta B chave-b1', 'POST expense Cafe ficticio chave-a1']);
+    expect(latest!.items).toEqual([]);
+  });
+
+  it('exposes a safe default when used without the provider', async () => {
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    await act(async () => {
+      root.render(createElement(Probe));
+      await flush();
+    });
+    roots.push(root);
+    expect(textOf(root)).toContain('items:none|online:true|pending:false');
+    await expect(latest!.submitCreate('expense', expensePayload)).rejects.toThrow();
+  });
+});

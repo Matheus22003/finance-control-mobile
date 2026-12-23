@@ -3,6 +3,7 @@ import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, 
 import { router } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
 
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { IntelligentAnalysis } from '@/components/IntelligentAnalysis';
 import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
@@ -11,6 +12,7 @@ import { getDashboard, type Dashboard } from '@/core/api/finance-api';
 import { sendMobilePushTest } from '@/core/api/mobile-device-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { isPushTestEnabled } from '@/core/notifications/push-test-availability';
+import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -34,10 +36,12 @@ export default function Home() {
 function AccountHome() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest, user, signOut } = useAuth();
+  const offline = useOffline();
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [sendingPush, setSendingPush] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const pushTestEnabled = isPushTestEnabled(__DEV__);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
@@ -88,7 +92,7 @@ function AccountHome() {
         accessibilityRole="button"
         accessibilityLabel="Sair"
         accessibilityHint="Encerra sua sessão."
-        onPress={() => void signOut()}
+        onPress={() => { if (offline.items.length > 0) setConfirmSignOut(true); else void signOut(); }}
         style={[styles.signOutButton, { borderColor: colors.border }]}
       >
         <SymbolView name={actionSymbols.signOut} size={20} tintColor={colors.primary} accessible={false} />
@@ -109,6 +113,15 @@ function AccountHome() {
         </Text>
       </Pressable>
     ) : null}
+    <ConfirmDialog
+      visible={confirmSignOut}
+      title="Sair com pendências?"
+      message={`Há ${offline.items.length} ${offline.items.length === 1 ? 'lançamento aguardando sincronizar' : 'lançamentos aguardando sincronizar'} nesta conta. ${offline.items.length === 1 ? 'Ele continua' : 'Eles continuam'} guardado${offline.items.length === 1 ? '' : 's'} neste aparelho e ${offline.items.length === 1 ? 'será enviado' : 'serão enviados'} quando você entrar de novo nesta conta com internet.`}
+      confirmLabel="Sair mesmo assim"
+      cancelLabel="Continuar aqui"
+      onConfirm={() => { setConfirmSignOut(false); void signOut(); }}
+      onCancel={() => setConfirmSignOut(false)}
+    />
   </Screen>;
 }
 function Action({
