@@ -5,6 +5,7 @@ import {
   DEFAULT_BACKOFF_MS,
   OfflineController,
   OfflineSubmitError,
+  UNCONFIRMED_DELETE_MESSAGE,
   createMemoryStorage,
   type OfflineApi,
   type OfflineControllerDeps,
@@ -16,10 +17,13 @@ type ServerCall = { method: string; path: string; key?: string; expected?: strin
 
 function makeServer() {
   const calls: ServerCall[] = [];
+  const probes: Array<{ resource: string; id: string }> = [];
   const state = {
     nextCreate: null as null | (() => Promise<unknown>),
     nextDelete: null as null | (() => Promise<unknown>),
     nextUpdate: null as null | (() => Promise<unknown>),
+    /** Resposta da reconsulta por id depois de DELETE sem resposta: true = já não existe (404). */
+    deleteGone: null as null | (() => Promise<boolean>),
   };
   const api: OfflineApi = {
     createExpense: async (_token, payload, key) => {
@@ -46,8 +50,12 @@ function makeServer() {
       calls.push({ method: 'PUT', path: `/finance/incomes/${id}`, expected, body: payload });
       return state.nextUpdate ? state.nextUpdate() : { id };
     },
+    confirmDeleteGone: async (_token, resource, serverId) => {
+      probes.push({ resource, id: serverId });
+      return state.deleteGone ? state.deleteGone() : false;
+    },
   };
-  return { api, calls, state };
+  return { api, calls, state, probes };
 }
 
 type HarnessOptions = Partial<OfflineControllerDeps> & { online?: boolean };
@@ -367,6 +375,70 @@ describe('offline queue controller', () => {
 
     expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
     expect(controller.items()).toEqual([]);
+  });
+
+  describe('delete without a confirmed response (response lost after the server deleted)', () => {
+    it('confirms the removal by rechecking the server instead of reporting that the item is still there', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      // O servidor apaga (204) e a resposta se perde no caminho: o fetch rejeita sem status.
+      server.state.nextDelete = vi.fn().mockRejectedValueOnce(new TypeError('Network request failed'));
+      server.state.deleteGone = async () => true;
+
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-gone', summary })).toBe('done');
+      // Um único DELETE (sem repetir a remoção) e uma reconsulta por id; a fila fica vazia.
+      expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+      expect(server.probes).toEqual([{ resource: 'expense', id: 'srv-gone' }]);
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('treats a timed-out or 5xx delete the same way: probe first, then confirm without resending', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextDelete = vi.fn().mockRejectedValueOnce(new ApiError('A solicitação demorou mais que o esperado.', 408));
+      server.state.deleteGone = async () => true;
+      expect(await controller.removeEntry({ resource: 'income', serverId: 'srv-inc', summary })).toBe('done');
+      expect(server.probes).toEqual([{ resource: 'income', id: 'srv-inc' }]);
+      expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('keeps the honest unconfirmed message when the server still has the item and re-probes when the network is back', async () => {
+      const { controller, server, online, storage } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      // Resposta perdida em todas as tentativas, e o servidor NÃO apagou: a reconsulta acha o lançamento.
+      server.state.nextDelete = vi.fn().mockRejectedValue(new TypeError('Network request failed'));
+      server.state.deleteGone = async () => false;
+
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-kept', summary })).toBe('queued');
+      await settle(DEFAULT_BACKOFF_MS[0]!);
+      await settle(DEFAULT_BACKOFF_MS[1]!);
+      await settle(DEFAULT_BACKOFF_MS[2]!);
+      const failed = controller.items()[0]!;
+      expect(failed.status).toBe('failed');
+      expect(failed.errorKind).toBe('retryable');
+      // A mensagem não afirma que o lançamento continua na lista.
+      expect(failed.error).toBe(UNCONFIRMED_DELETE_MESSAGE);
+      expect(failed.error).not.toContain('continua na sua lista');
+      // Cada tentativa sem resposta foi reconsultada; a que achou o item seguiu para nova tentativa.
+      expect(server.probes.length).toBeGreaterThanOrEqual(1);
+      const deletesAfterFailure = server.calls.filter(call => call.method === 'DELETE').length;
+
+      // A rede cai e volta; agora o servidor já não tem o item (apagado por outra via): a reconsulta
+      // confirma e o item some da fila sem nenhum DELETE novo nem "Tentar de novo".
+      online.value = false;
+      await controller.syncNow();
+      server.state.deleteGone = async () => true;
+      online.value = true;
+      await controller.syncNow();
+      await settle();
+      expect(controller.items()).toEqual([]);
+      expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(deletesAfterFailure);
+      expect(storage.data['user-a']!.items).toEqual([]);
+    });
   });
 
   it('merges create and remove of the same unsynced item into nothing sent', async () => {

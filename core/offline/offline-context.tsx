@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState, type PropsWithChildren } from 're
 import { AppState } from 'react-native';
 import * as Network from 'expo-network';
 
-import { createExpense, createIncome, deleteExpense, deleteIncome, updateExpense, updateIncome } from '@/core/api/finance-api';
+import { createExpense, createIncome, deleteExpense, deleteIncome, getExpense, getIncome, updateExpense, updateIncome } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 
 import { OfflineContext, type OfflineContextValue } from './context';
-import { OfflineController, createMemoryStorage, type OfflineApi, type OfflineStorage } from './controller';
+import { OfflineController, createMemoryStorage, isResourceGone, type OfflineApi, type OfflineStorage } from './controller';
 import { checkOnline } from './network';
 import { createFileOfflineStorage } from './storage';
 import type { OfflineItem } from './types';
@@ -25,6 +25,14 @@ const api: OfflineApi = {
     updateExpense(token, id, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate, category: payload.category ?? 'OTHER' }, { expectedUpdatedAt }),
   updateIncome: (token, id, payload, expectedUpdatedAt) =>
     updateIncome(token, id, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate }, { expectedUpdatedAt }),
+  confirmDeleteGone: async (token, resource, serverId) => {
+    try {
+      await (resource === 'expense' ? getExpense(token, serverId) : getIncome(token, serverId));
+      return false;
+    } catch (error) {
+      return isResourceGone(error);
+    }
+  },
 };
 function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -83,6 +91,7 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
         deleteIncome: (token, id, expected) => resolveApi().deleteIncome(token, id, expected),
         updateExpense: (token, id, payload, expected) => resolveApi().updateExpense(token, id, payload, expected),
         updateIncome: (token, id, payload, expected) => resolveApi().updateIncome(token, id, payload, expected),
+        confirmDeleteGone: (token, resource, serverId) => resolveApi().confirmDeleteGone?.(token, resource, serverId) ?? Promise.resolve(false),
       },
       authorizedRequest: operation => authorizedRef.current(operation),
       checkOnline: () => (onlineRef.current ?? checkOnline)(),
