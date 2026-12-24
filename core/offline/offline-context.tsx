@@ -45,7 +45,7 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
   const { user, isRestoring, accessToken, authorizedRequest } = useAuth();
   const notifyRefreshHint = useNotifyRefreshHint();
   const userId = !isRestoring && accessToken ? user?.id ?? null : null;
-  const [snapshot, setSnapshot] = useState<{ items: OfflineItem[]; online: boolean }>({ items: [], online: false });
+  const [snapshot, setSnapshot] = useState<{ items: OfflineItem[]; online: boolean; checked: boolean }>({ items: [], online: false, checked: false });
   const authorizedRef = useRef(authorizedRequest);
   authorizedRef.current = authorizedRequest;
   const notifyRef = useRef(notifyRefreshHint);
@@ -86,7 +86,7 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
       },
       authorizedRequest: operation => authorizedRef.current(operation),
       checkOnline: () => (onlineRef.current ?? checkOnline)(),
-      onQueueChanged: next => setSnapshot({ items: next.items, online: next.online }),
+      onQueueChanged: next => setSnapshot({ items: next.items, online: next.online, checked: Boolean(next.checked) }),
       onSynced: () => notifyRef.current(),
       newId,
     });
@@ -100,9 +100,16 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
   useEffect(() => {
     const subscription = AppState.addEventListener?.('change', nextState => {
       if (nextState === 'active' && controller.activeUser) void controller.syncNow();
+      if (nextState === 'active' && !controller.activeUser) void controller.refreshOnline();
     });
+    // Rede caindo ou voltando reflete logo no estado compartilhado (telas dependem dele).
     const networkSubscription = Network.addNetworkStateListener?.((event: { isConnected?: boolean | null; isInternetReachable?: boolean | null }) => {
-      if ((event.isConnected || event.isInternetReachable) && controller.activeUser) void controller.syncNow();
+      if (event.isConnected === false || event.isInternetReachable === false) {
+        controller.refreshOnline();
+        return;
+      }
+      if (controller.activeUser) void controller.syncNow();
+      else controller.refreshOnline();
     });
     return () => {
       subscription?.remove?.();
@@ -122,6 +129,8 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
   const value = useMemo<OfflineContextValue>(() => ({
     items: snapshot.items,
     online: snapshot.online,
+    offline: snapshot.checked && !snapshot.online,
+    refreshOnline: () => controller.refreshOnline(),
     hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
     submitCreate: (resource, payload) => controller.submitCreate({ resource, payload }),
     submitUpdate: (resource, serverId, payload, expectedUpdatedAt) => controller.submitUpdate({ resource, serverId, payload, expectedUpdatedAt }),
@@ -130,7 +139,7 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
     retry: id => controller.retry(id),
     discard: id => controller.discard(id),
     syncNow: () => controller.syncNow(),
-  }), [controller, snapshot.items, snapshot.online]);
+  }), [controller, snapshot.items, snapshot.online, snapshot.checked]);
 
   return <OfflineContext.Provider value={value}>{children}</OfflineContext.Provider>;
 }

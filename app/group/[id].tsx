@@ -6,6 +6,9 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { addGroupMember, getFriends, getGroup, removeGroupMember, type Friend, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
+import { OfflineNotice } from '@/components/OfflineNotice';
+import { useOffline } from '@/core/offline/context';
+import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -13,6 +16,9 @@ export default function GroupDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const colors = palette[useColorScheme() ?? 'light'];
   const { accessToken, isRestoring, user, authorizedRequest } = useAuth();
+  const offline = useOffline();
+  const offlineRef = useRef(offline.offline);
+  offlineRef.current = offline.offline;
   const [group, setGroup] = useState<Group | null>(null);
   const [friends, setFriends] = useState<Friend[]>([]);
   const [loading, setLoading] = useState(true);
@@ -20,8 +26,12 @@ export default function GroupDetail() {
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     const requestId = ++loadRequestId.current;
+    if (!force && offlineRef.current) {
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+      return;
+    }
     try {
       const [nextGroup, nextFriends] = await Promise.all([
         authorizedRequest(token => getGroup(token, id)),
@@ -32,7 +42,7 @@ export default function GroupDetail() {
       setFriends(nextFriends);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      Alert.alert('Não foi possível abrir o grupo', 'Tente novamente.');
+      if (!offlineRef.current) Alert.alert('Não foi possível abrir o grupo', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
@@ -50,7 +60,18 @@ export default function GroupDetail() {
   const memberIds = new Set(group?.members.map(member => member.userId) ?? []);
   const addableFriends = friends.filter(friend => !memberIds.has(friend.userId));
 
+  async function retry() {
+    if (await offline.refreshOnline().catch(() => false)) {
+      setLoading(true);
+      await load(true);
+    }
+  }
+
   async function run(action: () => Promise<unknown>) {
+    if (offline.offline) {
+      Alert.alert(OFFLINE_TITLE, offlineGuidance('alterar os membros do grupo'));
+      return;
+    }
     setWorking(true);
     try {
       await action();
@@ -71,7 +92,7 @@ export default function GroupDetail() {
         <Text style={[s.back, { color: colors.primary }]}>‹ Voltar</Text>
       </Pressable>
 
-      {loading ? <ActivityIndicator color={colors.primary} /> : group ? (
+      {offline.offline ? <OfflineNotice message="ver o grupo e alterar os membros" onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : group ? (
         <>
           <View>
             <Text style={[s.title, { color: colors.text }]}>{group.name}</Text>

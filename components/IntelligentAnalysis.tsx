@@ -7,6 +7,8 @@ import {
 } from '@/core/api/ai-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
+import { useOffline } from '@/core/offline/context';
+import { offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 import { useColorScheme } from './useColorScheme';
 
@@ -21,6 +23,7 @@ type Turn = { question: string; answer?: string };
 export function IntelligentAnalysis() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest } = useAuth();
+  const offline = useOffline();
   const [month, setMonth] = useState(localMonth);
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
   const [analysisError, setAnalysisError] = useState('');
@@ -49,6 +52,10 @@ export function IntelligentAnalysis() {
 
   async function analyze() {
     if (analysisRequest.current) return;
+    if (offline.offline) {
+      setAnalysisError(offlineGuidance('gerar a análise'));
+      return;
+    }
     const controller = new AbortController();
     analysisRequest.current = controller;
     setAnalyzing(true);
@@ -71,6 +78,10 @@ export function IntelligentAnalysis() {
   async function ask(rawQuestion: string) {
     const trimmed = rawQuestion.trim();
     if (!isValidAiQuestion(trimmed) || questionRequest.current) return;
+    if (offline.offline) {
+      setQuestionError(offlineGuidance('perguntar aos seus dados'));
+      return;
+    }
     const controller = new AbortController();
     questionRequest.current = controller;
     setAsking(true);
@@ -108,13 +119,18 @@ export function IntelligentAnalysis() {
     <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
       <Text accessibilityRole="header" style={title}>Análise Inteligente</Text>
       <Text style={muted}>Entenda suas finanças e descubra de onde vêm suas dívidas.</Text>
+      {offline.offline ? (
+        <Text accessibilityRole="alert" style={[body, { color: colors.warning }]}>
+          A Análise Inteligente precisa de internet. Conecte-se para gerar a análise e fazer perguntas.
+        </Text>
+      ) : null}
       <View style={styles.month}>
         <Action label="‹" accessibilityLabel="Mês anterior" colors={colors} onPress={() => changeMonth(-1)} />
         <Text accessibilityLiveRegion="polite" style={[body, styles.monthLabel]}>{formatMonth(month)}</Text>
         <Action label="›" accessibilityLabel="Mês seguinte" colors={colors} onPress={() => changeMonth(1)} />
       </View>
       <Action label={analyzing ? 'Analisando…' : analysis ? 'Atualizar análise' : 'Gerar análise'}
-        colors={colors} disabled={analyzing} onPress={() => void analyze()} />
+        colors={colors} disabled={analyzing || offline.offline} onPress={() => void analyze()} />
       {analysisError ? <Text accessibilityRole="alert" style={body}>{analysisError}</Text> : null}
       {analysis ? (
         <View style={styles.group}>
@@ -154,20 +170,20 @@ export function IntelligentAnalysis() {
         {questionError ? <Text accessibilityRole="alert" style={body}>{questionError}</Text> : null}
         <View style={styles.suggestions}>
           {suggestions.map((suggestion, index) => (
-            <Action key={index} label={suggestion} colors={colors} disabled={asking} onPress={() => void ask(suggestion)} />
+            <Action key={index} label={suggestion} colors={colors} disabled={asking || offline.offline} onPress={() => void ask(suggestion)} />
           ))}
         </View>
         <View style={styles.composer}>
           <TextInput
             accessibilityLabel="Pergunta sobre suas finanças"
-            editable={!asking} maxLength={QUESTION_MAX_LENGTH}
+            editable={!asking && !offline.offline} maxLength={QUESTION_MAX_LENGTH}
             value={question} onChangeText={setQuestion}
             returnKeyType="send" submitBehavior="submit" onSubmitEditing={() => void ask(question)}
             placeholder="Digite sua pergunta" placeholderTextColor={colors.textMuted}
             style={[body, styles.input, { borderColor: colors.borderStrong }]}
           />
           <Action label="Perguntar" colors={colors}
-            disabled={asking || !isValidAiQuestion(question)} onPress={() => void ask(question)} />
+            disabled={asking || offline.offline || !isValidAiQuestion(question)} onPress={() => void ask(question)} />
         </View>
       </View>
     </View>

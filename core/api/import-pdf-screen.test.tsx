@@ -15,7 +15,15 @@ const testState = vi.hoisted(() => ({
   chooseDocument: vi.fn(),
   deletedFiles: [] as string[],
   notifyRefresh: vi.fn(),
+  online: true,
+  offlineListeners: new Set<() => void>(),
+  refreshOnline: vi.fn(async () => true),
 }));
+
+function setOnline(online: boolean) {
+  testState.online = online;
+  for (const listener of [...testState.offlineListeners]) listener();
+}
 
 vi.mock('react-native', async () => {
   const React = await import('react');
@@ -69,6 +77,26 @@ vi.mock('@/components/Screen', async () => {
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
 vi.mock('@/core/refresh/refresh-context', () => ({ useNotifyRefreshHint: () => testState.notifyRefresh }));
+vi.mock('@/core/offline/context', async () => {
+  const React = await import('react');
+  return {
+    useOffline: () => {
+      const online = React.useSyncExternalStore(
+        (listener: () => void) => {
+          testState.offlineListeners.add(listener);
+          return () => { testState.offlineListeners.delete(listener); };
+        },
+        () => testState.online,
+      );
+      return React.useMemo(() => ({
+        items: [], online, offline: !online, hasPending: false,
+        refreshOnline: (...args: unknown[]) => (testState.refreshOnline as (...a: unknown[]) => Promise<boolean>)(...args),
+        submitCreate: async () => 'sent', submitUpdate: async () => ({ status: 'sent' }), resolveConflict: async () => 'sent',
+        removeEntry: async () => 'done', retry: async () => undefined, discard: async () => undefined, syncNow: async () => undefined,
+      }), [online]);
+    },
+  };
+});
 vi.mock('@/core/auth/auth-context', () => ({
   useAuth: () => ({
     accessToken: testState.accessToken,
@@ -218,6 +246,10 @@ describe('PDF import screen session renewal', () => {
     testState.chooseDocument.mockReset();
     testState.deletedFiles.length = 0;
     testState.notifyRefresh.mockReset();
+    testState.online = true;
+    testState.offlineListeners.clear();
+    testState.refreshOnline.mockReset();
+    testState.refreshOnline.mockResolvedValue(true);
     routes.confirm = token => (token === 'Bearer expired-token' ? json({ detail: 'expired' }, 401) : json(receipt));
     routes.edit = token => (token === 'Bearer expired-token' ? json({ detail: 'expired' }, 401) : json(draft));
     routes.upload = () => json(draft);
@@ -417,5 +449,52 @@ describe('PDF import screen session renewal', () => {
     await acceptConfirmAlert(root);
     expect(callsTo(fetchMock, (url, init) => url.includes('/confirm') && init?.method === 'POST')).toHaveLength(1);
     expect(getAllText(root)).toContain('Importação concluída');
+  });
+
+  it('turns the whole import off without connection, explains why and checks again from the notice', async () => {
+    const fetchMock = useRoutes();
+    testState.online = false;
+    const root = await renderScreen();
+    const text = getAllText(root);
+    expect(text).toContain('Sem conexão com o servidor');
+    expect(text).toContain('Importar PDF precisa de internet. Conecte-se e tente novamente.');
+    expect(getByRole(root, 'button', 'Selecionar PDF').props.disabled).toBe(true);
+    expect(getByRole(root, 'button', 'Selecionar PDF').props.accessibilityState?.disabled).toBe(true);
+    // Toque forçado no botão desligado não abre o seletor nem chama a API.
+    await act(async () => {
+      getByRole(root, 'button', 'Selecionar PDF').props.onPress?.();
+      await flushMicrotasks();
+    });
+    expect(testState.chooseDocument).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // "Verificar conexão" reconsulta a rede; se o servidor voltou, a tela reabre o fluxo.
+    testState.refreshOnline.mockImplementation(async () => { setOnline(true); return true; });
+    await press(root, 'Verificar conexão');
+    expect(testState.refreshOnline).toHaveBeenCalledOnce();
+    expect(getAllText(root)).not.toContain('Importar PDF precisa de internet');
+    expect(getByRole(root, 'button', 'Selecionar PDF').props.disabled).toBe(false);
+  });
+
+  it('keeps a loaded draft visible but turns off review actions while offline', async () => {
+    testState.accessToken = 'token';
+    const fetchMock = useRoutes();
+    const root = await renderScreen();
+    await openDraft(root, fetchMock);
+    expect(getAllText(root)).toContain('Cafe Exemplo');
+
+    await act(async () => { setOnline(false); await flushMicrotasks(); });
+    expect(getAllText(root)).toContain('Revisar lançamentos');
+    expect(getAllText(root)).toContain('Importar PDF precisa de internet');
+    expect(getByRole(root, 'button', 'Confirmar importação').props.disabled).toBe(true);
+    expect(getByRole(root, 'button', 'Editar: Cafe Exemplo').props.disabled).toBe(true);
+    expect(getByRole(root, 'button', 'Importar: Cafe Exemplo').props.disabled).toBe(true);
+    // Navegar continua permitido.
+    expect(getByRole(root, 'button', '‹ Voltar').props.disabled).toBe(false);
+
+    const before = fetchMock.mock.calls.length;
+    await press(root, 'Confirmar importação');
+    expect(getAllText(root)).not.toContain('Confirmar importação?');
+    expect(fetchMock.mock.calls.length).toBe(before);
   });
 });

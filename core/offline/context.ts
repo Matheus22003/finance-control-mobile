@@ -7,6 +7,10 @@ export type OfflineContextValue = {
   items: OfflineItem[];
   /** Última checagem real (rede do aparelho + /health). Começa em falso até a primeira confirmação. */
   online: boolean;
+  /** Verdadeiro só depois de uma checagem real que não alcançou o servidor (antes de checar, fica falso). */
+  offline: boolean;
+  /** Refaz a checagem real de conexão agora (mesmo sem fila) e atualiza `online`. */
+  refreshOnline(): Promise<boolean>;
   hasPending: boolean;
   submitCreate(resource: OfflineResource, payload: OfflineCreatePayload): Promise<SubmitResult>;
   /** Edita um lançamento; offline vai para a fila e um conflito volta como `{ status: 'conflict' }`. */
@@ -22,6 +26,8 @@ export type OfflineContextValue = {
 const detached: OfflineContextValue = {
   items: [],
   online: true,
+  offline: false,
+  refreshOnline: async () => true,
   hasPending: false,
   submitCreate: async () => { throw new OfflineSubmitError('Não foi possível salvar agora. Tente novamente.'); },
   submitUpdate: async () => { throw new OfflineSubmitError('Não foi possível salvar agora. Tente novamente.'); },

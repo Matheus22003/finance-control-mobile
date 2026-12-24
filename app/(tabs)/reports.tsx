@@ -4,12 +4,16 @@ import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 
 import { Brand } from '@/components/Brand';
+import { OfflineNotice } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { downloadReportCsv, getReportOverview, type ReportOverview } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 import { formatReportOutcome } from '@/core/finance/report-summary';
+import { useOffline } from '@/core/offline/context';
+import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
+import { createReportCache, type CachedReport } from '@/core/offline/report-cache';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -17,13 +21,28 @@ const WINDOW_MONTHS = 6;
 const money = (value: number | string) =>
   new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 const percent = (value: number | string) => `${Math.round(Number(value))}%`;
+const savedAtLabel = (iso: string) => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? null
+    : date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+};
 
 export default function Reports() {
   const colors = palette[useColorScheme() ?? 'light'];
-  const { authorizedRequest } = useAuth();
+  const { authorizedRequest, user } = useAuth();
+  const offline = useOffline();
+  const isOffline = offline.offline;
+  const offlineRef = useRef(offline.offline);
+  offlineRef.current = offline.offline;
+  const userId = user?.id ?? null;
+  const cacheRef = useRef<ReturnType<typeof createReportCache> | null>(null);
   const [to, setTo] = useState(() => localMonth());
   const [from, setFrom] = useState(() => shiftMonth(localMonth(), -(WINDOW_MONTHS - 1)));
   const [report, setReport] = useState<ReportOverview | null>(null);
+  const [reportRange, setReportRange] = useState<string | null>(null);
+  const [savedAt, setSavedAt] = useState<string | null>(null);
+  const [failedRefresh, setFailedRefresh] = useState(false);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -31,43 +50,100 @@ export default function Reports() {
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
   const loadedRangeRef = useRef<string | null>(null);
+  const wasOffline = useRef(offline.offline);
+
+  const getCache = () => {
+    if (!cacheRef.current) cacheRef.current = createReportCache();
+    return cacheRef.current;
+  };
+
+  // Último relatório salvo desta conta: aparece na hora quando a tela abre sem conexão.
+  const showCached = useCallback((entry: CachedReport) => {
+    loadedRangeRef.current = `${entry.from}:${entry.to}`;
+    setReport(entry.report);
+    setReportRange(`${entry.from}:${entry.to}`);
+    setSavedAt(entry.savedAt);
+  }, []);
 
   const load = useCallback(async () => {
     const requestId = ++loadRequestId.current;
     setFailed(false);
+    if (offlineRef.current) {
+      // Sem servidor: não chama a API; o último relatório salvo aparece com a marca de desatualizado.
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+      return;
+    }
     try {
       const nextReport = await authorizedRequest(token => getReportOverview(token, from, to));
       if (!mounted.current || requestId !== loadRequestId.current) return;
       loadedRangeRef.current = rangeKey;
+      const saved = new Date().toISOString();
       setReport(nextReport);
+      setReportRange(rangeKey);
+      setSavedAt(saved);
+      setFailedRefresh(false);
+      if (userId) void getCache().save(userId, { from, to, savedAt: saved, report: nextReport });
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
       if (loadedRangeRef.current !== rangeKey) {
         loadedRangeRef.current = null;
         setReport(null);
-        setFailed(true);
+        setReportRange(null);
+        if (!offlineRef.current) setFailed(true);
+      } else {
+        // O período já carregado continua visível, porém marcado como desatualizado.
+        setFailedRefresh(true);
       }
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest, from, rangeKey, to]);
+  }, [authorizedRequest, from, rangeKey, to, userId]);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
+
+  // Ao abrir sem conexão (ou enquanto offline sem nada carregado), tenta o último relatório salvo da conta.
+  useEffect(() => {
+    if (!userId || !isOffline || report) return;
+    let cancelled = false;
+    void getCache().load(userId).then(entry => {
+      if (cancelled || !entry || !mounted.current) return;
+      showCached(entry);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // A busca só interessa quando a conexão cai ou a conta muda, não a cada relatório carregado.
+  }, [isOffline, userId, showCached]);
+
+  // A conexão voltou (ex.: depois de "Verificar conexão" ou da rede): busca a versão atual.
+  useEffect(() => {
+    const returned = wasOffline.current && !offline.offline;
+    wasOffline.current = offline.offline;
+    if (returned) {
+      setLoading(true);
+      void load();
+    }
+  }, [offline.offline, load]);
+
   useScreenRefresh(load, rangeKey);
 
   const canMoveForward = to < localMonth();
-  const openPlusPaid = Number(report?.debts.openDebtsCount ?? 0) + Number(report?.debts.paidDebtsCount ?? 0);
   function slide(delta: number) {
-    if (delta > 0 && !canMoveForward) return;
+    if (isOffline || (delta > 0 && !canMoveForward)) return;
     setFrom(current => shiftMonth(current, delta));
     setTo(current => shiftMonth(current, delta));
   }
 
   async function exportCsv() {
+    if (isOffline) {
+      Alert.alert(OFFLINE_TITLE, offlineGuidance('exportar o relatório em CSV'));
+      return;
+    }
     setExporting(true);
     try {
       const csv = await authorizedRequest(token => downloadReportCsv(token, from, to));
@@ -88,6 +164,16 @@ export default function Reports() {
     }
   }
 
+  // Offline mostra o último estado (mesmo que de outro período); online só o do período selecionado.
+  const shown = report && (isOffline || reportRange === rangeKey) ? report : null;
+  const stale = shown !== null && (isOffline || failedRefresh);
+  // O período exibido é o do relatório mostrado (os dados carregados podem não ter fromMonth/toMonth em respostas antigas de teste).
+  const periodFrom = stale && shown!.fromMonth ? shown!.fromMonth : from;
+  const periodTo = stale && shown!.toMonth ? shown!.toMonth : to;
+  const savedLabel = savedAt ? savedAtLabel(savedAt) : null;
+  const moveEnabled = !isOffline && canMoveForward;
+  const exportBlocked = exporting || isOffline;
+
   return (
     <Screen
       refreshControl={
@@ -105,27 +191,43 @@ export default function Reports() {
       </Text>
 
       <View style={[s.period, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Pressable accessibilityLabel="Período anterior" onPress={() => slide(-1)}>
-          <Text style={[s.arrow, { color: colors.primary }]}>‹</Text>
+        <Pressable accessibilityLabel="Período anterior" accessibilityState={{ disabled: isOffline }} disabled={isOffline} onPress={() => slide(-1)}>
+          <Text style={[s.arrow, { color: isOffline ? colors.border : colors.primary }]}>‹</Text>
         </Pressable>
         <View style={s.periodCenter}>
           <Text style={[s.periodLabel, { color: colors.textMuted }]}>Período</Text>
           <Text style={[s.periodValue, { color: colors.text }]}>
-            {formatMonth(from)} — {formatMonth(to)}
+            {formatMonth(periodFrom)} — {formatMonth(periodTo)}
           </Text>
         </View>
         <Pressable
           accessibilityLabel="Próximo período"
-          disabled={!canMoveForward}
+          accessibilityState={{ disabled: !moveEnabled }}
+          disabled={!moveEnabled}
           onPress={() => slide(1)}
         >
-          <Text style={[s.arrow, { color: canMoveForward ? colors.primary : colors.border }]}>›</Text>
+          <Text style={[s.arrow, { color: moveEnabled ? colors.primary : colors.border }]}>›</Text>
         </Pressable>
       </View>
 
-      {loading && !report ? <ActivityIndicator color={colors.primary} /> : null}
+      {stale ? (
+        <View accessibilityRole="alert" style={[s.staleBanner, { backgroundColor: colors.surfaceMuted, borderColor: colors.warning }]}>
+          <Text style={[s.staleBadge, { color: colors.warning }]}>Desatualizado</Text>
+          <Text style={[s.muted, { color: colors.textMuted }]}>
+            {isOffline
+              ? `Sem conexão com o servidor. Este é o último relatório carregado${savedLabel ? ` em ${savedLabel}` : ''} e pode estar desatualizado.`
+              : 'Não foi possível atualizar agora. Este é o último relatório carregado e pode estar desatualizado.'}
+          </Text>
+        </View>
+      ) : null}
 
-      {!loading && failed ? (
+      {isOffline && !shown ? (
+        <OfflineNotice message="carregar relatórios" onRetry={async () => { await offline.refreshOnline().catch(() => false); }} />
+      ) : null}
+
+      {!isOffline && loading && !shown ? <ActivityIndicator color={colors.primary} /> : null}
+
+      {!isOffline && !loading && failed && !shown ? (
         <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Text style={[s.summary, { color: colors.text }]}>Não foi possível carregar o relatório</Text>
           <Text style={[s.muted, { color: colors.textMuted }]}>
@@ -137,37 +239,37 @@ export default function Reports() {
         </View>
       ) : null}
 
-      {report ? (
+      {shown ? (
         <>
           <View style={s.cards}>
-            <Metric label="Receitas" value={money(report.finance.totalIncome)} color={colors.positive} colors={colors} />
-            <Metric label="Despesas" value={money(report.finance.totalExpenses)} color={colors.danger} colors={colors} />
+            <Metric label="Receitas" value={money(shown.finance.totalIncome)} color={colors.positive} colors={colors} />
+            <Metric label="Despesas" value={money(shown.finance.totalExpenses)} color={colors.danger} colors={colors} />
           </View>
 
           <View style={[s.hero, { backgroundColor: colors.primary }]}>
             <Text style={[s.heroLabel, { color: colors.onPrimary }]}>Saldo do período</Text>
-            <Text style={[s.heroValue, { color: colors.onPrimary }]}>{money(report.finance.balance)}</Text>
+            <Text style={[s.heroValue, { color: colors.onPrimary }]}>{money(shown.finance.balance)}</Text>
             <Text style={[s.heroLabel, { color: colors.onPrimary }]}>
               {formatReportOutcome(
-                report.finance.balance,
-                report.finance.savingsRatePercentage,
-                report.monthCount,
+                shown.finance.balance,
+                shown.finance.savingsRatePercentage,
+                shown.monthCount,
               )}
             </Text>
           </View>
 
           <Text style={[s.section, { color: colors.text }]}>Destaques</Text>
           <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-            <Info label="Média de receitas" value={money(report.highlights.averageMonthlyIncome)} c={colors} />
-            <Info label="Média de despesas" value={money(report.highlights.averageMonthlyExpenses)} c={colors} />
-            <Info label="Maior categoria" value={report.highlights.highestExpenseCategory ?? '—'} c={colors} />
-            <Info label="Melhor mês" value={report.highlights.bestBalanceMonth ?? '—'} c={colors} />
+            <Info label="Média de receitas" value={money(shown.highlights.averageMonthlyIncome)} c={colors} />
+            <Info label="Média de despesas" value={money(shown.highlights.averageMonthlyExpenses)} c={colors} />
+            <Info label="Maior categoria" value={shown.highlights.highestExpenseCategory ?? '—'} c={colors} />
+            <Info label="Melhor mês" value={shown.highlights.bestBalanceMonth ?? '—'} c={colors} />
           </View>
 
           <Text style={[s.section, { color: colors.text }]}>Despesas por categoria</Text>
           <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-            {report.finance.expenseCategories.length ? (
-              report.finance.expenseCategories.map(item => (
+            {shown.finance.expenseCategories.length ? (
+              shown.finance.expenseCategories.map(item => (
                 <Info
                   key={item.category}
                   label={item.name}
@@ -182,20 +284,27 @@ export default function Reports() {
 
           <Text style={[s.section, { color: colors.text }]}>Dívidas</Text>
           <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-            <Info label="Volume total" value={money(report.debts.totalVolume)} c={colors} />
-            <Info label="Você deve" value={money(report.debts.totalOwed)} c={colors} />
-            <Info label="A receber" value={money(report.debts.totalToReceive)} c={colors} />
-            <Info label="Em aberto" value={`${report.debts.openDebtsCount} de ${openPlusPaid} dívidas`} c={colors} />
+            <Info label="Volume total" value={money(shown.debts.totalVolume)} c={colors} />
+            <Info label="Você deve" value={money(shown.debts.totalOwed)} c={colors} />
+            <Info label="A receber" value={money(shown.debts.totalToReceive)} c={colors} />
+            <Info label="Em aberto" value={`${shown.debts.openDebtsCount} de ${Number(shown.debts.openDebtsCount) + Number(shown.debts.paidDebtsCount)} dívidas`} c={colors} />
           </View>
 
           <Pressable
             accessibilityRole="button"
-            disabled={exporting}
-            onPress={() => void exportCsv()}
-            style={[s.export, { backgroundColor: colors.primary }, exporting && s.disabled]}
+            accessibilityLabel="Exportar CSV"
+            accessibilityState={{ disabled: exportBlocked }}
+            disabled={exportBlocked}
+            onPress={exportBlocked ? undefined : () => void exportCsv()}
+            style={[s.export, { backgroundColor: colors.primary }, exportBlocked && s.disabled]}
           >
             {exporting ? <ActivityIndicator color="#fff" /> : <Text style={s.exportText}>Exportar CSV</Text>}
           </Pressable>
+          {isOffline ? (
+            <Text style={[s.muted, { color: colors.textMuted }]}>
+              Exportar CSV precisa de internet. Os números acima continuam disponíveis para consulta.
+            </Text>
+          ) : null}
         </>
       ) : null}
     </Screen>
@@ -228,6 +337,8 @@ const s = StyleSheet.create({
   arrow: { fontFamily: 'Inter_800ExtraBold', fontSize: 28, paddingHorizontal: 10 },
   periodLabel: { fontFamily: 'Inter_400Regular', fontSize: 11 },
   periodValue: { fontFamily: 'Inter_700Bold', fontSize: 13 },
+  staleBanner: { borderWidth: 1, borderRadius: radius.component, padding: 12, gap: 4 },
+  staleBadge: { fontFamily: 'Inter_800ExtraBold', fontSize: 12, textTransform: 'uppercase', letterSpacing: .4 },
   cards: { flexDirection: 'row', gap: 10 },
   metric: { flex: 1, borderWidth: 1, borderRadius: radius.component, padding: 14, gap: 8 },
   metricValue: { fontFamily: 'Inter_800ExtraBold', fontSize: 18 },

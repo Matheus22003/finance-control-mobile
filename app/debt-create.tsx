@@ -3,10 +3,13 @@ import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View 
 import { router } from 'expo-router';
 
 import { Screen } from '@/components/Screen';
+import { OfflineNotice } from '@/components/OfflineNotice';
 import { useColorScheme } from '@/components/useColorScheme';
 import { createDebt, getPeople, type Person } from '@/core/api/debts-api';
 import { getGroups, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
+import { useOffline } from '@/core/offline/context';
+import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { formatCents, isValidSplit, parseAmountToCents, remainingCents, type Share } from '@/core/finance/split';
 import { categoryLabel } from '@/core/finance/labels';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -17,6 +20,9 @@ const categories = ['FOOD', 'RENT', 'TRANSPORT', 'TRAVEL', 'LOAN', 'OTHER'];
 export default function DebtCreate() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest } = useAuth();
+  const offline = useOffline();
+  const offlineRef = useRef(offline.offline);
+  offlineRef.current = offline.offline;
   const [people, setPeople] = useState<Person[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState<string | null>(null);
@@ -30,8 +36,13 @@ export default function DebtCreate() {
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     const requestId = ++loadRequestId.current;
+    if (!force && offlineRef.current) {
+      // Criar dívida precisa de internet: sem conexão a tela só mostra o aviso.
+      if (mounted.current && requestId === loadRequestId.current) setLoading(false);
+      return;
+    }
     try {
       const [nextPeople, nextGroups] = await Promise.all([
         authorizedRequest(getPeople),
@@ -42,7 +53,7 @@ export default function DebtCreate() {
       setGroups(nextGroups);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      Alert.alert('Não foi possível carregar participantes', 'Tente novamente.');
+      if (!offlineRef.current) Alert.alert('Não foi possível carregar participantes', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
@@ -54,6 +65,13 @@ export default function DebtCreate() {
     };
   }, []);
   useScreenRefresh(load);
+
+  async function retry() {
+    if (await offline.refreshOnline().catch(() => false)) {
+      setLoading(true);
+      await load(true);
+    }
+  }
 
   const payer = useMemo(() => people.find(person => person.isCurrentUser), [people]);
   const totalCents = parseAmountToCents(totalInput);
@@ -92,6 +110,10 @@ export default function DebtCreate() {
   }
 
   async function save() {
+    if (offline.offline) {
+      Alert.alert(OFFLINE_TITLE, offlineGuidance('criar uma dívida'));
+      return;
+    }
     if (!description.trim() || totalCents === null || !payer || !splitIsValid) {
       Alert.alert('Revise a dívida', 'Informe descrição, valor total e uma divisão que some exatamente o total.');
       return;
@@ -122,7 +144,7 @@ export default function DebtCreate() {
       </Pressable>
       <Text style={[s.title, { color: colors.text }]}>Nova dívida</Text>
 
-      {loading ? <ActivityIndicator color={colors.primary} /> : (
+      {offline.offline ? <OfflineNotice message="criar uma dívida" onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : (
         <View style={[s.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Field label="Descrição" value={description} onChangeText={setDescription} placeholder="Ex.: Jantar de sexta" colors={colors} />
           <Field label="Valor total" value={totalInput} onChangeText={changeTotal} keyboardType="decimal-pad" placeholder="0,00" colors={colors} />
