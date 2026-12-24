@@ -11,6 +11,10 @@ import {
   type OfflineControllerDeps,
 } from './controller';
 import { parseQueue } from './queue';
+
+/** Formato do Idempotency-Key que o finance-service declara (UUID, versão 4). */
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 import type { OfflineQueue } from './types';
 
 type ServerCall = { method: string; path: string; key?: string; expected?: string; body?: unknown };
@@ -102,7 +106,8 @@ describe('offline queue controller', () => {
 
     expect(result).toBe('sent');
     expect(server.calls).toHaveLength(1);
-    expect(server.calls[0]).toMatchObject({ method: 'POST', path: '/finance/expenses', key: 'id-2', body: payload });
+    expect(server.calls[0]).toMatchObject({ method: 'POST', path: '/finance/expenses', body: payload });
+    expect(server.calls[0]!.key).toMatch(UUID_V4);
     expect(controller.items()).toEqual([]);
     expect(storage.data['user-a'].items).toEqual([]);
   });
@@ -129,7 +134,7 @@ describe('offline queue controller', () => {
       'DELETE /finance/expenses/srv-77',
     ]);
     expect(restarted.server.calls[2]).toMatchObject({ expected: '2026-12-01T10:00:00Z' });
-    expect(restarted.server.calls[0]!.key).toBe('id-2');
+    expect(restarted.server.calls[0]!.key).toMatch(UUID_V4);
     expect(restarted.controller.items()).toEqual([]);
   });
 
@@ -189,7 +194,8 @@ describe('offline queue controller', () => {
     await settle(DEFAULT_BACKOFF_MS[2]!);
     expect(server.calls).toHaveLength(4);
     expect(controller.items()).toEqual([]);
-    expect(new Set(server.calls.map(call => call.key))).toEqual(new Set(['id-2']));
+    expect(server.calls.every(call => call.key === server.calls[0]!.key)).toBe(true);
+    expect(server.calls[0]!.key).toMatch(UUID_V4);
     expect(server.calls.every(call => JSON.stringify(call.body) === JSON.stringify(payload))).toBe(true);
     expect(synced).toHaveBeenCalledOnce();
   });
@@ -258,7 +264,7 @@ describe('offline queue controller', () => {
     expect(refresh).toHaveBeenCalledOnce();
     expect(seenTokens).toEqual(['expired-token', 'fresh-token']);
     expect(server.calls).toHaveLength(1);
-    expect(server.calls[0]!.key).toBe('id-2');
+    expect(server.calls[0]!.key).toMatch(UUID_V4);
     expect(controller.items()).toEqual([]);
   });
 
@@ -311,11 +317,10 @@ describe('offline queue controller', () => {
     expect(server.calls).toHaveLength(2);
   });
 
-  it('keeps the item as failed with a specific message when the server reports the key was reused', async () => {
-    const storage = createMemoryStorage({
+  it('keeps the item as failed with a specific message when the server reports the key was reused', async () => {    const storage = createMemoryStorage({
       'user-a': {
         version: 1,
-        items: [{ op: 'create', id: 'local:fixed', resource: 'expense', payload, idempotencyKey: 'key-fixed', status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z' }],
+        items: [{ op: 'create', id: 'local:fixed', resource: 'expense', payload, idempotencyKey: '33333333-3333-4333-8333-333333333333', status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z' }],
       },
     });
     const server = makeServer();
@@ -860,13 +865,14 @@ describe('offline queue controller', () => {
       expect(controller.items()).toHaveLength(1);
       expect(controller.items()[0]).toMatchObject({ op: 'create', id: localId, payload: { description: 'Cafe maior', amount: 18 } });
       const localItem = controller.items()[0]!;
-      expect(localItem.op === 'create' ? localItem.idempotencyKey : null).toBe('id-2');
+      expect(localItem.op === 'create' ? localItem.idempotencyKey : null).toMatch(UUID_V4);
       expect(server.calls).toHaveLength(0);
 
       online.value = true;
       await controller.syncNow();
       expect(server.calls).toHaveLength(1);
-      expect(server.calls[0]).toMatchObject({ method: 'POST', key: 'id-2', body: { description: 'Cafe maior', amount: 18 } });
+      expect(server.calls[0]).toMatchObject({ method: 'POST', body: { description: 'Cafe maior', amount: 18 } });
+      expect(server.calls[0]!.key).toMatch(UUID_V4);
       expect(controller.items()).toEqual([]);
     });
 
@@ -925,4 +931,93 @@ describe('offline queue controller', () => {
       expect(server.calls).toHaveLength(1);
     });
   });
+  it('keeps the Idempotency-Key UUID v4 even when injected newId returns a non-UUID id (legacy provider generator shape)', async () => {
+    // O provider antigo injetava um gerador base36. A chave do POST nunca pode sair dele.
+    const legacyNewId = () => 'mfx7u1k2-a1b2c3d4';
+    const { controller, server } = makeController({ newId: legacyNewId });
+    await controller.setActiveUser('user-a');
+    await settle();
+
+    expect(await controller.submitCreate({ resource: 'expense', payload })).toBe('sent');
+    expect(server.calls).toHaveLength(1);
+    expect(server.calls[0]!.key).toMatch(UUID_V4);
+    expect(server.calls[0]!.key).not.toBe('mfx7u1k2-a1b2c3d4');
+
+    // Edição e remoção de item do servidor não mandam Idempotency-Key; o id local do item
+    // continua vindo do gerador injetado (não é cabeçalho HTTP).
+    const { controller: c2, server: s2, online } = makeController({ newId: legacyNewId });
+    await c2.setActiveUser('user-a');
+    await settle();
+    online.value = false;
+    await c2.syncNow();
+    await c2.submitCreate({ resource: 'income', payload: { description: 'Entrada', amount: 40, transactionDate: '2026-12-24' } });
+    await c2.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload });
+    expect(await c2.removeEntry({ resource: 'income', serverId: 'srv-inc', summary })).toBe('queued');
+    const queued = c2.items();
+    expect(queued.map(item => item.id)).toEqual(['local:mfx7u1k2-a1b2c3d4', 'update:mfx7u1k2-a1b2c3d4', 'delete:mfx7u1k2-a1b2c3d4']);
+    expect(queued[0]!.op === 'create' ? queued[0]!.idempotencyKey : null).toMatch(UUID_V4);
+
+    online.value = true;
+    await c2.syncNow();
+    expect(s2.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    expect(s2.calls.find(call => call.method === 'POST')!.key).toMatch(UUID_V4);
+    expect(s2.calls.find(call => call.method === 'PUT')).not.toHaveProperty('key');
+    expect(s2.calls.find(call => call.method === 'DELETE')).not.toHaveProperty('key');
+    expect(c2.items()).toEqual([]);
+  });
+
+  it('migrates a legacy non-UUID create key on load, persists it and leaves valid UUID keys untouched', async () => {
+    const legacyKey = 'mfx7u1k2-a1b2c3d4';
+    const validKey = '55555555-5555-4555-8555-555555555555';
+    const legacyStorage = createMemoryStorage({
+      'user-a': {
+        version: 1,
+        items: [
+          { op: 'create', id: 'local:old', resource: 'expense', payload, idempotencyKey: legacyKey, status: 'pending', attempts: 0, createdAt: '2026-12-24T09:00:00Z' },
+          { op: 'create', id: 'local:ok', resource: 'income', payload: { description: 'Valida', amount: 20, transactionDate: '2026-12-24' }, idempotencyKey: validKey, status: 'pending', attempts: 0, createdAt: '2026-12-24T09:10:00Z' },
+        ],
+      },
+    });
+    const { controller, server } = makeController({ storage: legacyStorage, online: false });
+    await controller.setActiveUser('user-a');
+    await settle();
+
+    const migrated = legacyStorage.data['user-a']!.items.find(item => item.id === 'local:old')!;
+    if (migrated.op !== 'create') throw new Error('expected create');
+    expect(migrated.idempotencyKey).toMatch(UUID_V4);
+    expect(migrated.idempotencyKey).not.toBe(legacyKey);
+    const kept = legacyStorage.data['user-a']!.items.find(item => item.id === 'local:ok')!;
+    if (kept.op !== 'create') throw new Error('expected create');
+    expect(kept.idempotencyKey).toBe(validKey);
+    // Já persistido antes de tentar enviar.
+    expect(server.calls).toHaveLength(0);
+
+    // Quando a rede volta, cada um sai com a sua chave: a legada trocada e a válida original.
+    const { controller: c3, server: s3, online } = makeController({ storage: legacyStorage, online: false });
+    await c3.setActiveUser('user-a');
+    await settle();
+    online.value = true;
+    await c3.syncNow();
+    expect(s3.calls.filter(call => call.method === 'POST').map(call => call.key)).toEqual([migrated.idempotencyKey, validKey]);
+    expect(c3.items()).toEqual([]);
+  });
+
+  it('falls back to a valid UUID v4 Idempotency-Key when crypto.randomUUID is unavailable', async () => {
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      expect(await controller.submitCreate({ resource: 'expense', payload })).toBe('sent');
+      expect(await controller.submitCreate({ resource: 'income', payload: { description: 'Entrada', amount: 30, transactionDate: '2026-12-24' } })).toBe('sent');
+      expect(server.calls).toHaveLength(2);
+      const [first, second] = server.calls.map(call => call.key);
+      expect(first).toMatch(UUID_V4);
+      expect(second).toMatch(UUID_V4);
+      expect(first).not.toBe(second);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
 });

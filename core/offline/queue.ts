@@ -190,10 +190,51 @@ export function resetFailed(queue: OfflineQueue, id: string, includeConflicts = 
   return patchItem(queue, id, { status: 'pending', attempts: 0, error: undefined, errorKind: undefined, nextAttemptAt: undefined });
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Chave no formato UUID canônico (o que o finance-service aceita no cabeçalho Idempotency-Key). */
+export function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value);
+}
+
+function fallbackUuid(): string {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
+    const random = (Math.random() * 16) | 0;
+    const value = char === 'x' ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
+
+/** UUID v4: crypto.randomUUID quando existe, senão o gerador com Math.random (mesmo formato). */
+export function createUuid(): string {
+  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  return cryptoApi?.randomUUID ? cryptoApi.randomUUID() : fallbackUuid();
+}
+
 /** Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício. */
 export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
   const items = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
   return { ...queue, items };
+}
+
+/**
+ * Item legado com Idempotency-Key fora do formato UUID (gerador antigo do provedor): o
+ * finance-service recusa o cabeçalho antes de criar qualquer coisa, então essa chave nunca criou
+ * um lançamento e pode ser trocada por uma UUID sem risco de duplicar. Chaves UUID válidas ficam
+ * intactas (podem ter criado; repetir com a mesma chave é replay idempotente, não duplica). Se o
+ * item já tinha falhado com a chave antiga, volta a ser tentado sozinho com a nova.
+ */
+export function migrateLegacyCreateKeys(queue: OfflineQueue): { queue: OfflineQueue; changed: boolean } {
+  let changed = false;
+  const items = queue.items.map(item => {
+    if (item.op !== 'create' || isUuid(item.idempotencyKey)) return item;
+    changed = true;
+    const migrated = { ...item, idempotencyKey: createUuid() };
+    return item.status === 'failed'
+      ? applyPatch(migrated, { status: 'pending', attempts: 0, error: undefined, errorKind: undefined, nextAttemptAt: undefined })
+      : migrated;
+  });
+  return changed ? { queue: { ...queue, items }, changed } : { queue, changed };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

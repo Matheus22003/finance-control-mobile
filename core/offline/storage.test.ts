@@ -44,7 +44,7 @@ describe('file offline storage', () => {
       items: [{
         op: 'create' as const, id: 'local:a', resource: 'expense' as const,
         payload: { description: 'Cafe ficticio', amount: 12.5, transactionDate: '2026-12-24' },
-        idempotencyKey: 'chave-a', status: 'pending' as const, attempts: 0, createdAt: '2026-12-24T10:00:00Z',
+        idempotencyKey: '11111111-1111-4111-8111-111111111111', status: 'pending' as const, attempts: 0, createdAt: '2026-12-24T10:00:00Z',
       }],
     };
     await storage.save('user-a', queueA);
@@ -75,7 +75,7 @@ describe('file offline storage', () => {
       version: 1,
       items: [{
         op: 'create', id: 'local:a', resource: 'income', payload: { description: 'Entrada', amount: 10, transactionDate: '2026-12-24' },
-        idempotencyKey: 'chave', status: 'sending', attempts: 1, createdAt: '2026-12-24T10:00:00Z',
+        idempotencyKey: '22222222-2222-4222-8222-222222222222', status: 'sending', attempts: 1, createdAt: '2026-12-24T10:00:00Z',
       }],
     }));
     const loaded = await storage.load('user-a');
