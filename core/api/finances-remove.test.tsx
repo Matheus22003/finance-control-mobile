@@ -4,6 +4,7 @@ import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import FinancesScreen from '@/app/(tabs)/finances';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
+import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -105,22 +106,43 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
-type Server = { expenses: Array<typeof firstExpense>; deleteGate: ReturnType<typeof createDeferred<Response>> | null };
+type LedgerRow = typeof firstExpense;
+type Server = {
+  expenses: LedgerRow[];
+  /** Quando definido, o GET de despesas devolve só as linhas do mês pedido em `from`. */
+  monthly: Record<string, LedgerRow[]> | null;
+  deleteGate: ReturnType<typeof createDeferred<Response>> | null;
+};
 
 let server: Server;
 let fetchMock: ReturnType<typeof vi.fn>;
 
+function rowIdFromUrl(url: string) {
+  return String(url).split('/').pop()!;
+}
+
 function installServer() {
-  server = { expenses: [firstExpense, secondExpense], deleteGate: null };
+  server = { expenses: [firstExpense, secondExpense], monthly: null, deleteGate: null };
   fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (method === 'DELETE') {
       const gate = server.deleteGate;
       const response = gate ? await gate.promise : new Response(null, { status: 204 });
-      if (response.ok) server.expenses = server.expenses.filter(item => !String(url).endsWith(item.id));
+      if (response.ok) {
+        const id = rowIdFromUrl(url);
+        server.expenses = server.expenses.filter(item => item.id !== id);
+        for (const rows of Object.values(server.monthly ?? {})) {
+          const at = rows.findIndex(item => item.id === id);
+          if (at >= 0) rows.splice(at, 1);
+        }
+      }
       return response;
     }
-    if (String(url).includes('/finance/expenses')) return json(server.expenses);
+    if (String(url).includes('/finance/expenses')) {
+      if (!server.monthly) return json(server.expenses);
+      const month = /[?&]from=(\d{4}-\d{2})/.exec(String(url))?.[1] ?? '';
+      return json(server.monthly[month] ?? []);
+    }
     if (String(url).includes('/finance/incomes')) return json([]);
     if (String(url).includes('/finance/budgets')) return json(budget);
     if (String(url).includes('/finance/goals')) return json([]);
@@ -147,6 +169,13 @@ async function renderScreen() {
   });
   roots.push(root);
   return root;
+}
+
+function pressedByText(root: Root, text: string): TestInstance {
+  return root.container.queryAll(
+    instance => instance.type === 'Pressable' && getTextContent(instance) === text,
+    { includeSelf: true },
+  )[0]!;
 }
 
 async function pressRemoveAt(root: Root, index: number) {
@@ -398,5 +427,121 @@ describe('removing a transaction from the finances list', () => {
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).not.toContain('Removendo…');
     expect(getAllText(root)).toContain('Onibus ficticio');
+  });
+
+  describe('switching months while a removal is pending', () => {
+    const current = localMonth();
+    const previous = shiftMonth(current, -1);
+    const currentRows = [
+      { ...firstExpense, transactionDate: `${current}-24` },
+      { ...secondExpense, transactionDate: `${current}-23` },
+    ];
+    const olderRow = { id: 'expense-old', description: 'Padaria do mes anterior', amount: 42, transactionDate: `${previous}-10`, category: 'FOOD' };
+
+    beforeEach(() => {
+      server.expenses = [];
+      server.monthly = { [current]: [...currentRows], [previous]: [olderRow] };
+    });
+
+    function readsSince(count: number) {
+      return expenseReads().slice(count).map(([url]) => String(url));
+    }
+
+    it('keeps the list and the label on the month now selected after the server confirms, and the old month does not overwrite it', async () => {
+      server.deleteGate = createDeferred<Response>();
+      const root = await renderScreen();
+      expect(getAllText(root)).toContain(formatMonth(current));
+      expect(getAllText(root)).toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain(olderRow.description);
+
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removendo…');
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-1');
+
+      await act(async () => {
+        pressedByText(root, '‹').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).toContain(olderRow.description);
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 42,00');
+      expect(getAllText(root)).not.toContain('Removendo…');
+
+      const readsBeforeConfirm = expenseReads().length;
+      await act(async () => {
+        server.deleteGate!.resolve(new Response(null, { status: 204 }));
+        await flushMicrotasks();
+      });
+
+      // A confirmação da remoção de dezembro não pode reconsultar nem pintar o mês antigo.
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).not.toContain(formatMonth(current));
+      expect(getAllText(root)).toContain(olderRow.description);
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 42,00');
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(readsSince(readsBeforeConfirm).every(url => url.includes(`from=${previous}-01`))).toBe(true);
+      expect(readsSince(readsBeforeConfirm).some(url => url.includes(`from=${current}-01`))).toBe(false);
+      expect(testState.alert).not.toHaveBeenCalled();
+
+      // O mês antigo continua navegável e mostra o que restou lá.
+      await act(async () => {
+        pressedByText(root, '›').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(current));
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 10,00');
+      expect(getAllText(root)).not.toContain(olderRow.description);
+    });
+
+    it('shows the failure notice while the other month is on screen and does not bring the old month list back', async () => {
+      server.deleteGate = createDeferred<Response>();
+      const root = await renderScreen();
+
+      await pressRemoveAt(root, 0);
+      await act(async () => {
+        pressedByText(root, '‹').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).toContain(olderRow.description);
+
+      const readsBeforeConfirm = expenseReads().length;
+      await act(async () => {
+        server.deleteGate!.resolve(json({ detail: 'erro' }, 500));
+        await flushMicrotasks();
+      });
+
+      expect(testState.alert).toHaveBeenCalledOnce();
+      expect(testState.alert).toHaveBeenCalledWith(
+        'Não foi possível remover o lançamento',
+        'O lançamento continua na sua lista. Verifique a conexão e tente novamente.',
+      );
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).not.toContain(formatMonth(current));
+      expect(getAllText(root)).toContain(olderRow.description);
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 42,00');
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(readsSince(readsBeforeConfirm).some(url => url.includes(`from=${current}-01`))).toBe(false);
+
+      // Ao voltar para o mês de origem, o lançamento que falhou continua lá e voltou a ser removível.
+      await act(async () => {
+        pressedByText(root, '›').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(current));
+      expect(getAllText(root)).toContain('Mercado ficticio');
+      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 133,45');
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+    });
   });
 });
