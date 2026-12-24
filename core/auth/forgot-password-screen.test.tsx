@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 const testState = vi.hoisted(() => ({
+  accessToken: null as string | null,
   dismissKeyboard: vi.fn(),
+  isRestoring: false,
+  redirects: [] as Array<{ href?: unknown }>,
   requestPasswordRecovery: vi.fn(),
 }));
 
@@ -25,6 +28,10 @@ vi.mock('react-native', async () => {
 
 vi.mock('expo-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => children,
+  Redirect: (props: { href?: unknown }) => {
+    testState.redirects.push(props);
+    return null;
+  },
 }));
 vi.mock('@/components/Brand', () => ({ Brand: () => null }));
 vi.mock('@/components/Screen', async () => {
@@ -32,6 +39,9 @@ vi.mock('@/components/Screen', async () => {
   return { Screen: ({ children }: { children?: ReactNode }) => React.createElement('Screen', null, children) };
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
+vi.mock('@/core/auth/auth-context', () => ({
+  useAuth: () => ({ accessToken: testState.accessToken, isRestoring: testState.isRestoring }),
+}));
 vi.mock('@/core/auth/mobile-auth-api', () => ({
   requestPasswordRecovery: testState.requestPasswordRecovery,
 }));
@@ -100,6 +110,9 @@ async function pressSend(root: Root) {
 
 describe('mobile password recovery screen', () => {
   beforeEach(() => {
+    testState.accessToken = null;
+    testState.isRestoring = false;
+    testState.redirects = [];
     testState.dismissKeyboard.mockReset();
     testState.requestPasswordRecovery.mockReset();
   });
@@ -110,6 +123,53 @@ describe('mobile password recovery screen', () => {
         root.unmount();
       });
     }
+  });
+
+  it('redirects a signed-in person to the home screen instead of showing the recovery form', async () => {
+    testState.accessToken = 'token';
+    const root = await renderScreen();
+
+    expect(testState.redirects).toEqual([{ href: '/' }]);
+    expect(getAllText(root)).not.toContain('Recuperar senha');
+    expect(root.container.queryAll(instance => instance.type === 'TextInput')).toHaveLength(0);
+    expect(root.container.queryAll(instance => instance.props.accessibilityRole === 'button')).toHaveLength(0);
+    expect(testState.requestPasswordRecovery).not.toHaveBeenCalled();
+  });
+
+  it('renders nothing while the saved session is still being restored and shows the form once it is gone', async () => {
+    testState.isRestoring = true;
+    const root = await renderScreen();
+
+    expect(testState.redirects).toEqual([]);
+    expect(getAllText(root)).toBe('');
+    expect(root.container.queryAll(instance => instance.type === 'TextInput')).toHaveLength(0);
+
+    // Terminou de restaurar sem sessão: o formulário aparece normalmente.
+    testState.isRestoring = false;
+    await act(async () => {
+      root.render(<ForgotPassword />);
+    });
+    expect(testState.redirects).toEqual([]);
+    expect(getByLabel(root, 'E-mail')).toBeTruthy();
+    expect(getAllText(root)).toContain('Recuperar senha');
+  });
+
+  it('shows a message about the email itself when the server refuses the address format with 400 or 422', async () => {
+    testState.requestPasswordRecovery.mockRejectedValueOnce(new ApiError('validation', 400));
+    const root = await renderScreen();
+    await fillEmail(root, 'taylor@-example.invalid');
+
+    await pressSend(root);
+
+    expect(getAllText(root)).toContain('Confira o e-mail informado.');
+    expect(getAllText(root)).not.toContain('Verifique seu e-mail');
+    expect(getAllText(root)).not.toContain('Não foi possível processar a solicitação agora.');
+    expect(getByLabel(root, 'E-mail').props.value).toBe('taylor@-example.invalid');
+
+    testState.requestPasswordRecovery.mockRejectedValueOnce(new ApiError('validation', 422));
+    await pressSend(root);
+    expect(getAllText(root)).toContain('Confira o e-mail informado.');
+    expect(getByRole(root, 'link', 'Voltar ao login')).toBeTruthy();
   });
 
   it('renders the email field with the email keyboard and no autocapitalization', async () => {

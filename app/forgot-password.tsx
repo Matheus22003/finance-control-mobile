@@ -1,4 +1,4 @@
-import { Link } from 'expo-router';
+import { Link, Redirect } from 'expo-router';
 import { useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
@@ -13,6 +13,7 @@ import {
 import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
+import { useAuth } from '@/core/auth/auth-context';
 import { isValidEmail } from '@/core/auth/registration-validation';
 import { requestPasswordRecovery } from '@/core/auth/mobile-auth-api';
 import { PASSWORD_RECOVERY_SENT_MESSAGE, passwordRecoveryErrorMessage } from '@/core/auth/password-recovery';
@@ -28,6 +29,12 @@ export default function ForgotPassword() {
   const [sent, setSent] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const { accessToken, isRestoring } = useAuth();
+
+  // Mesmo padrão de login e cadastro: quem já tem sessão não vê o formulário de recuperação
+  // (nem dispara o pedido com Authorization).
+  if (isRestoring) return null;
+  if (accessToken) return <Redirect href="/" />;
 
   function updateEmail(value: string) {
     setEmail(value);

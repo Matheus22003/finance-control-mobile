@@ -16,6 +16,9 @@ describe('password recovery messages', () => {
     expect(passwordRecoveryErrorMessage(new ApiError('unavailable', 503))).toBe('Serviço indisponível. Tente novamente em instantes.');
     expect(passwordRecoveryErrorMessage(new ApiError('boom', 500))).toBe('Serviço indisponível. Tente novamente em instantes.');
     expect(passwordRecoveryErrorMessage(new ApiError('timeout', 408))).toBe('A solicitação demorou mais que o esperado. Tente novamente.');
+    // 400/422: o servidor recusou o formato do e-mail que a checagem local aceitou.
+    expect(passwordRecoveryErrorMessage(new ApiError('validation', 400))).toBe('Confira o e-mail informado.');
+    expect(passwordRecoveryErrorMessage(new ApiError('validation', 422))).toBe('Confira o e-mail informado.');
     expect(passwordRecoveryErrorMessage(new TypeError('Network request failed'))).toBe('Confira sua conexão e tente novamente.');
     expect(passwordRecoveryErrorMessage(new Error('qualquer outra coisa'))).toBe('Não foi possível processar a solicitação agora. Tente novamente.');
   });
