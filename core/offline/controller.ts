@@ -244,13 +244,7 @@ export class OfflineController {
       if (!pending) {
         pending = this.deps.storage.load(userId)
           .catch(() => emptyQueue())
-          .then(async loaded => {
-            const normalized = Q.normalizeLoadedQueue(loaded);
-            const { queue: migrated, changed } = Q.migrateLegacyCreateKeys(normalized);
-            this.queues.set(userId, migrated);
-            // Chave legada trocada ao carregar: já fica gravada no disco antes de tentar enviar.
-            if (changed) await this.persist(userId);
-          })
+          .then(loaded => { this.queues.set(userId, Q.normalizeLoadedQueue(loaded)); })
           .finally(() => { this.loading.delete(userId); });
         this.loading.set(userId, pending);
       }
@@ -585,9 +579,21 @@ export class OfflineController {
   private async attempt(userId: string, id: string): Promise<AttemptOutcome> {
     const backoff = this.deps.backoffMs ?? DEFAULT_BACKOFF_MS;
     const maxRetries = this.deps.maxRetries ?? DEFAULT_MAX_RETRIES;
-    const item = Q.findItem(this.queue(userId), id);
-    if (!item || item.status !== 'pending' || this.inFlight.has(id) || this.activeUserId !== userId) return 'gone';
+    const found = Q.findItem(this.queue(userId), id);
+    if (!found || found.status !== 'pending' || this.inFlight.has(id) || this.activeUserId !== userId) return 'gone';
     this.inFlight.add(id);
+    // Item legado com Idempotency-Key fora do formato UUID: a chave é regenerada NO ENVIO e
+    // persistida ANTES do POST (o finance-service recusa a chave inválida na conversão, sem gravar
+    // lançamento nem chave; a nova UUID evita o 400 terminal para sempre). Chave já UUID fica
+    // intacta: se já criou, reenviar a mesma é replay idempotente, não duplica.
+    let item = found;
+    if (item.op === 'create') {
+      const migrated = Q.migrateLegacyCreateKey(item, () => this.newKey());
+      if (migrated) {
+        item = migrated;
+        this.update(userId, queue => Q.patchItem(queue, id, { idempotencyKey: migrated.idempotencyKey }));
+      }
+    }
     this.update(userId, queue => Q.patchItem(queue, id, { status: 'sending', error: undefined, errorKind: undefined, nextAttemptAt: undefined }));
     await this.persist(userId);
     let outcome: AttemptOutcome;
@@ -764,7 +770,8 @@ export class OfflineController {
 
   /**
    * Idempotency-Key vai no cabeçalho que o finance-service declara como UUID. O gerador é sempre
-   * UUID, mesmo que `deps.newId` (ids locais) devolva outra coisa: a chave sai do contrato local.
+   * UUID forte (expo-crypto via Q.createUuid), mesmo que `deps.newId` (ids locais) devolva outra
+   * coisa: a chave sai do contrato local, nunca daquele override.
    */
   private newKey(): string {
     return this.deps.newUuid ? this.deps.newUuid() : Q.createUuid();

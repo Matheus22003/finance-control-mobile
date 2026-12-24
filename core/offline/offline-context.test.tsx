@@ -203,8 +203,13 @@ describe('OfflineProvider', () => {
     expect(bundle.calls).toHaveLength(1);
     expect(textOf(root)).toContain('items:create:pending|online:false|pending:true');
     expect(storage.data['user-a']!.items).toHaveLength(1);
-    expect(storage.data['user-a']!.items[0]).toMatchObject({ op: 'create', resource: 'income', idempotencyKey: expect.any(String) });
-    expect(storage.data['user-a']!.items[0]!.id).toMatch(/^local:/);
+    const queued = storage.data['user-a']!.items[0]!;
+    expect(queued).toMatchObject({ op: 'create', resource: 'income' });
+    // Chave real persistida é UUID v4 (não qualquer texto: o servidor recusa qualquer outra coisa).
+    if (queued.op !== 'create') throw new Error('expected create');
+    expect(queued.idempotencyKey).toMatch(UUID_V4);
+    // O id local leva o prefixo da fila + UUID v4 (não base36).
+    expect(queued.id.replace(/^local:/, '')).toMatch(UUID_V4);
   });
 
   it('removes a local item by fusion, without calling the server, and queues removal of server items', async () => {
@@ -445,6 +450,8 @@ describe('OfflineProvider', () => {
       throw new Error('Unexpected request: ' + method + ' ' + path);
     });
     vi.stubGlobal('fetch', fetchDouble);
+    const Crypto = await import('expo-crypto');
+    const uuidSpy = vi.spyOn(Crypto, 'randomUUID');
     try {
       const storage = createMemoryStorage();
       let online = true;
@@ -456,7 +463,7 @@ describe('OfflineProvider', () => {
           await flush();
         });
 
-        // Online: o POST sai com a chave UUID v4 gerada pelo controller (não com o id local do provider).
+        // Online: o POST sai com a chave UUID v4 gerada pelo expo-crypto (não com o id local).
         let result: string | undefined;
         await act(async () => {
           result = await latest!.submitCreate('expense', expensePayload);
@@ -467,7 +474,9 @@ describe('OfflineProvider', () => {
         expect(requests[0]).toMatchObject({ method: 'POST', path: '/api/v1/finance/expenses' });
         expect(requests[0]!.key).toMatch(UUID_V4);
         expect(requests[0]!.key).not.toMatch(/^local:/);
-        // O id local continua com o prefixo da fila, mas é UUID também (não base36).
+        // O gerador forte (expo-crypto.randomUUID) foi o que produziu a chave que chegou ao header.
+        const generated = uuidSpy.mock.results.map(entry => entry.value as string);
+        expect(generated).toContain(requests[0]!.key);
         expect(storage.data['user-a']!.items).toEqual([]);
 
         // Offline: a criação fica na fila com a chave UUID já gravada e a envia igual quando a rede volta.
@@ -491,16 +500,18 @@ describe('OfflineProvider', () => {
         expect(requests[1]).toMatchObject({ method: 'POST', path: '/api/v1/finance/incomes' });
         expect(requests[1]!.key).toMatch(UUID_V4);
         expect(requests[1]!.key).toBe((queued as { idempotencyKey: string }).idempotencyKey);
+        expect(uuidSpy.mock.results.map(entry => entry.value as string)).toContain(requests[1]!.key);
         expect(latest!.items).toEqual([]);
       } finally {
         await act(async () => { root.unmount(); await flush(4); });
       }
     } finally {
+      uuidSpy.mockRestore();
       vi.unstubAllGlobals();
     }
   });
 
-  it('keeps a valid UUID key from disk untouched and migrates a legacy base36 key at load without duplicating', async () => {
+  it('regenerates a legacy base36 key only at send time (persisted before the API call), keeps a valid UUID key untouched, and Tentar de novo sends a UUID', async () => {
     const validKey = '44444444-4444-4444-8444-444444444444';
     const legacyKey = 'mfx7u1k2-a1b2c3d4';
     const storage = createMemoryStorage({
@@ -509,36 +520,54 @@ describe('OfflineProvider', () => {
         items: [
           // Chave UUID válida: pode ter criado; tem de ser reenviada igual (replay idempotente).
           { op: 'create', id: 'local:ok', resource: 'expense', payload: expensePayload, idempotencyKey: validKey, status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z' },
-          // Chave legada fora do formato UUID: o servidor recusou antes de criar; ganha UUID nova.
+          // Chave legada fora do formato UUID, já failed (3 retentativas estouradas com 400 terminal).
           { op: 'create', id: 'local:old', resource: 'income', payload: { description: 'Receita antiga', amount: 30, transactionDate: '2026-12-24' }, idempotencyKey: legacyKey, status: 'failed', attempts: 4, error: 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.', errorKind: 'terminal', createdAt: '2026-12-24T09:00:00Z' },
         ],
       },
     });
+    // Captura, no instante de cada POST, o que está gravado no disco (prova de persistir ANTES do POST).
+    const posted: Array<{ desc: string; key: string; diskKey: string | undefined; diskStatus: string | undefined }> = [];
     const bundle = makeApi();
+    bundle.api.createExpense = vi.fn(async (_token: string, payload, key: string) => {
+      const disk = storage.data['user-a']!.items.find(item => item.id === 'local:ok');
+      posted.push({ desc: payload.description, key, diskKey: disk?.op === 'create' ? disk.idempotencyKey : undefined, diskStatus: disk?.status });
+      return { id: 'srv-ok' };
+    });
+    bundle.api.createIncome = vi.fn(async (_token: string, payload, key: string) => {
+      const disk = storage.data['user-a']!.items.find(item => item.id === 'local:old');
+      posted.push({ desc: payload.description, key, diskKey: disk?.op === 'create' ? disk.idempotencyKey : undefined, diskStatus: disk?.status });
+      return { id: 'srv-old' };
+    });
     let online = false;
     await renderProvider(storage, bundle, async () => online);
     await act(async () => { await flush(); });
 
-    const migrated = storage.data['user-a']!.items.find(item => item.id === 'local:old')!;
-    if (migrated.op !== 'create') throw new Error('expected create');
-    expect(migrated.idempotencyKey).toMatch(UUID_V4);
-    expect(migrated.idempotencyKey).not.toBe(legacyKey);
-    // A migração já ficou gravada no disco, e o item legado que falhou volta a tentar sozinho.
-    expect(migrated.status).toBe('pending');
-    expect(migrated.error).toBeUndefined();
-    const kept = storage.data['user-a']!.items.find(item => item.id === 'local:ok')!;
-    if (kept.op !== 'create') throw new Error('expected create');
-    expect(kept.idempotencyKey).toBe(validKey);
-    expect(bundle.calls).toEqual([]);
+    // Na carga e offline nada é migrado: a chave legada continua a persistida e o item segue failed.
+    const beforeSend = storage.data['user-a']!.items.find(item => item.id === 'local:old')!;
+    if (beforeSend.op !== 'create') throw new Error('expected create');
+    expect(beforeSend.idempotencyKey).toBe(legacyKey);
+    expect(beforeSend.status).toBe('failed');
+    expect(posted).toEqual([]);
 
+    // A rede volta: o item pending válido sai com a PRÓPRIA chave (não é regenerada).
     online = true;
     await act(async () => { await latest!.syncNow(); await flush(); });
-    expect(bundle.calls).toEqual([
-      'POST expense Cafe ficticio ' + validKey,
-      'POST income Receita antiga ' + migrated.idempotencyKey,
-    ]);
-    expect(latest!.items).toEqual([]);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ desc: expensePayload.description, key: validKey, diskKey: validKey });
+    expect(posted[0]!.diskStatus).toBe('sending');
+    expect(storage.data['user-a']!.items.find(item => item.id === 'local:ok')).toBeUndefined();
+
+    // "Tentar de novo" no legado: a chave é regenerada ANTES do POST e já está no disco quando o POST sai.
+    await act(async () => { await latest!.retry('local:old'); await flush(); });
+    expect(posted).toHaveLength(2);
+    const sent = posted[1]!;
+    expect(sent.desc).toBe('Receita antiga');
+    expect(sent.key).toMatch(UUID_V4);
+    expect(sent.key).not.toBe(legacyKey);
+    expect(sent.diskKey).toBe(sent.key);
+    expect(sent.diskStatus).toBe('sending');
     expect(storage.data['user-a']!.items).toEqual([]);
+    expect(latest!.items).toEqual([]);
   });
 
   it('confirms a lost-response delete through the real API probe: GET by id 404 means removed, 200 means still pending until a later probe', async () => {

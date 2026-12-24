@@ -9,5 +9,6 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['core/**/*.test.ts', 'core/**/*.test.tsx'],
+    setupFiles: ['./vitest.setup.ts'],
   },
 });
