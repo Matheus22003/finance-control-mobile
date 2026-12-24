@@ -81,6 +81,20 @@ function getAllText(root: Root): string {
     .replace(/\u00a0/g, ' ');
 }
 
+/** Texto da lista "Lançamentos do mês" na ordem em que foi desenhado (entre o título e a seção seguinte). */
+function transactionListText(root: Root): string {
+  const all = getAllText(root);
+  const title = 'Lançamentos do mês | ';
+  const start = all.indexOf(title);
+  const end = all.indexOf(' | Orçamento mensal', start);
+  return all.slice(start + title.length, end < 0 ? undefined : end);
+}
+
+/** Os nomes dados, na ordem em que aparecem na lista de lançamentos. */
+function transactionNamesInOrder(root: Root, names: string[]): string[] {
+  return transactionListText(root).split(' | ').filter(part => names.includes(part));
+}
+
 function removeButtons(root: Root): TestInstance[] {
   return root.container.queryAll(
     instance => instance.type === 'Pressable' && getTextContent(instance) === 'Remover',
@@ -186,8 +200,17 @@ async function pressRemoveAt(root: Root, index: number) {
   });
 }
 
+/** Deixa passar o tempo da janela de proteção do Remover; a linha confirmada só então sai. */
+async function settleWindow(ms = 3000) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await flushMicrotasks();
+  });
+}
+
 describe('removing a transaction from the finances list', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     testState.accessToken = 'token';
     testState.refresh.mockReset();
     testState.alert.mockReset();
@@ -200,6 +223,7 @@ describe('removing a transaction from the finances list', () => {
         root.unmount();
       });
     }
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -224,12 +248,22 @@ describe('removing a transaction from the finances list', () => {
       await flushMicrotasks();
     });
 
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    // Confirmado: a linha vira espaço inerte "Removido", sem botão acionável, e o total já não a inclui.
+    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
     expect(getAllText(root)).not.toContain('Removendo…');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
+    expect(removeButtons(root)).toHaveLength(1);
+    expect(removeButtons(root)[0]!.props.disabled).toBe(true);
     expect(testState.alert).not.toHaveBeenCalled();
     expect(expenseReads().length).toBeGreaterThanOrEqual(2);
+
+    await settleWindow();
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).not.toContain('Removido');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(removeButtons(root)).toHaveLength(1);
+    expect(removeButtons(root)[0]!.props.disabled).toBe(false);
   });
 
   it('restores the item and explains the failure when the server refuses the delete', async () => {
@@ -275,6 +309,8 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Removendo…');
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(testState.alert).not.toHaveBeenCalled();
@@ -313,6 +349,8 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Removendo…');
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
@@ -338,6 +376,7 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(deletes()).toHaveLength(1);
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
   });
@@ -370,12 +409,14 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Removendo…');
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
   });
 
-  it('releases the lock after the confirmation so the next item can be removed normally', async () => {
+  it('releases the lock after the protection window so the next item can be removed normally', async () => {
     server.deleteGate = createDeferred<Response>();
     const root = await renderScreen();
 
@@ -384,7 +425,17 @@ describe('removing a transaction from the finances list', () => {
       server.deleteGate!.resolve(new Response(null, { status: 204 }));
       await flushMicrotasks();
     });
+    // Ainda no espaço inerte: o vizinho está desabilitado e um toque à força não dispara DELETE.
+    expect(getAllText(root)).toContain('Removido');
+    await act(async () => {
+      removeButtons(root)[0]!.props.onPress?.();
+      await flushMicrotasks();
+    });
+    expect(deletes()).toHaveLength(1);
+
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
 
     server.deleteGate = createDeferred<Response>();
     await pressRemoveAt(root, 0);
@@ -397,6 +448,9 @@ describe('removing a transaction from the finances list', () => {
       server.deleteGate!.resolve(new Response(null, { status: 204 }));
       await flushMicrotasks();
     });
+    expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00');
+    expect(getAllText(root)).toContain('R$ 0,00');
+    await settleWindow();
     expect(getAllText(root)).not.toContain('Onibus ficticio');
     expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
     expect(testState.alert).not.toHaveBeenCalled();
@@ -424,8 +478,14 @@ describe('removing a transaction from the finances list', () => {
       server.deleteGate!.resolve(new Response(null, { status: 204 }));
       await flushMicrotasks();
     });
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    // A reconsulta já não traz o item, mas o espaço inerte continua segurando o lugar.
+    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
     expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+
+    await settleWindow();
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
   });
 
@@ -542,6 +602,348 @@ describe('removing a transaction from the finances list', () => {
       expect(getAllText(root)).toContain('R$ 133,45');
       expect(getAllText(root)).not.toContain('Removendo…');
       expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+    });
+  });
+
+  describe('burst of taps after the server confirms quickly (b15 D2 defect)', () => {
+    const thirdExpense = { id: 'expense-3', description: 'Cafe ficticio', amount: 20, transactionDate: '2026-12-22', category: 'FOOD' };
+    // Total dos tres: R$ 153,45. Removido so o primeiro (R$ 123,45), a lista fica com os dois
+    // vizinhos e o total em R$ 30,00. No defeito do b15, os toques seguintes levavam tambem
+    // os vizinhos e o total caia para R$ 20,00 ou menos.
+    beforeEach(() => {
+      server.expenses = [firstExpense, secondExpense, thirdExpense];
+      server.deleteGate = null;
+    });
+
+    it('five taps about 0.5 s apart at the same spot with the server answering in ~100 ms remove exactly one and keep the neighbors', async () => {
+      const root = await renderScreen();
+      expect(getAllText(root)).toContain('R$ 153,45');
+      expect(removeButtons(root)).toHaveLength(3);
+
+      // O servidor confirma em ms (gate nulo). O mesmo ponto da tela é batido 5 vezes a cada 0,5 s.
+      // 1º toque: remoção confirmada; a linha vira o espaço inerte "Removido", sem botão.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        removeButtons(root)[0]?.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(deletes()).toHaveLength(1);
+      expect(getAllText(root)).toContain('Removido');
+      // Sem o espaço inerte, a linha já teria saído e este ponto passaria a ser o "Remover" do
+      // vizinho que subiu. O teste força o handler desse vizinho (mais severo que o toque real,
+      // que bateria numa linha sem botão): nada pode ser emitido enquanto o espaço estiver lá.
+      expect(removeButtons(root)).toHaveLength(2);
+      for (let tap = 2; tap <= 5; tap += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+          removeButtons(root)[0]?.props.onPress?.();
+          await flushMicrotasks();
+        });
+        expect(deletes()).toHaveLength(1);
+        expect(getAllText(root)).toContain('Removido');
+        expect(getAllText(root)).toContain('Onibus ficticio');
+        expect(getAllText(root)).toContain('R$ 30,00');
+      }
+      expect(testState.alert).not.toHaveBeenCalled();
+
+      await settleWindow();
+      expect(deletes()).toHaveLength(1);
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-1');
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
+    });
+
+    it('taps on another row right after the confirmation are ignored during the protection window', async () => {
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      // O DELETE ja foi confirmado e a linha tocada virou espaco inerte; toques em outra linha
+      // (a que subiu ou a de baixo) nao podem disparar nada enquanto o espaco estiver la.
+      expect(getAllText(root)).toContain('Removido');
+      expect(getAllText(root)).not.toContain('Removendo…');
+
+      for (let tap = 0; tap < 3; tap += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(400);
+          const buttons = removeButtons(root);
+          buttons[0]?.props.onPress?.();
+          buttons[buttons.length - 1]?.props.onPress?.();
+          await flushMicrotasks();
+        });
+      }
+      expect(deletes()).toHaveLength(1);
+      expect(getAllText(root)).toContain('Removido');
+
+      await settleWindow();
+      expect(deletes()).toHaveLength(1);
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
+    });
+
+    it('after the window the next item is removable again and a single tap removes only it', async () => {
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removido');
+      await settleWindow();
+
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+      server.deleteGate = createDeferred<Response>();
+      await pressRemoveAt(root, 0);
+      expect(deletes()).toHaveLength(2);
+      expect(String(deletes()[1]![0])).toContain('/api/v1/finance/expenses/expense-2');
+      expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | Removendo… | − R$ 10,00');
+      expect(getAllText(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
+
+      await act(async () => {
+        server.deleteGate!.resolve(new Response(null, { status: 204 }));
+        await flushMicrotasks();
+      });
+      await settleWindow();
+      expect(getAllText(root)).not.toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 20,00');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-3']);
+    });
+
+    it('keeps the total coherent with what is visible during the window and after it', async () => {
+      const root = await renderScreen();
+      expect(getAllText(root)).toContain('R$ 153,45');
+
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removido');
+      expect(getAllText(root)).toContain('Mercado ficticio');
+      // O item ainda ocupa a linha, mas ja aparece marcado como removido e nao soma no total.
+      expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
+      expect(getAllText(root)).toContain('R$ 30,00');
+
+      await settleWindow();
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 30,00');
+    });
+
+    it('restores the item with a single notice when the server refuses the delete during a burst', async () => {
+      server.deleteGate = createDeferred<Response>();
+      const root = await renderScreen();
+
+      const tapped = removeButtons(root)[0]!;
+      await act(async () => {
+        tapped.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain('Removendo…');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        removeButtons(root)[1]!.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(deletes()).toHaveLength(1);
+
+      await act(async () => {
+        server.deleteGate!.resolve(json({ detail: 'erro' }, 500));
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45');
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 153,45');
+      expect(testState.alert).toHaveBeenCalledOnce();
+      expect(removeButtons(root)).toHaveLength(3);
+      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+
+      // Restaurado, o item seguinte ja pode ser removido normalmente.
+      await pressRemoveAt(root, 1);
+      expect(deletes()).toHaveLength(2);
+      expect(String(deletes()[1]![0])).toContain('/api/v1/finance/expenses/expense-2');
+    });
+
+    it('keeps the Removido line in its own position: removing the middle item does not move it to the top', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+
+      await pressRemoveAt(root, 1);
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-2');
+
+      // Durante a janela: Novo | Meio "Removido" | Velho. A linha confirmada fica entre as vizinhas,
+      // esmaecida e sem botao; nao salta para o topo nem empurra as outras.
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain(
+        'Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio | 22/12/2026 · Alimentação | − R$ 20,00 | Editar | Remover',
+      );
+      expect(transactionListText(root)).not.toContain('Removendo…');
+      expect(removeButtons(root)).toHaveLength(2);
+      expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
+      expect(getAllText(root)).toContain('R$ 143,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 143,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-3']);
+    });
+
+    it('keeps the Removido line in its own position: removing the last item does not put it above the newest', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+
+      await pressRemoveAt(root, 2);
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-3');
+
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain(
+        'Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00 | Editar | Remover | Cafe ficticio | 22/12/2026 · Alimentação | Removido | − R$ 20,00',
+      );
+      expect(getAllText(root)).toContain('R$ 133,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 133,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-2']);
+    });
+
+    it('keeps the Removido line in its own position even when the reload returns before the window ends', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+
+      await pressRemoveAt(root, 1);
+      // A reconsulta pos-204 ja voltou sem o item; o espaco inerte continua no lugar original.
+      expect(expenseReads().length).toBeGreaterThanOrEqual(2);
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio');
+
+      const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
+      await act(async () => {
+        refreshControl.props.onRefresh?.();
+        await flushMicrotasks();
+      });
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(getAllText(root)).toContain('R$ 143,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+    });
+
+    it('keeps the inert space, the total and the lock when the person pulls to refresh during the window', async () => {
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removido');
+
+      const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
+      await act(async () => {
+        refreshControl.props.onRefresh?.();
+        await flushMicrotasks();
+      });
+
+      // A reconsulta traz o servidor sem o item, mas o espaço continua no lugar ate a janela acabar.
+      expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
+      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
+      expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
+      await act(async () => {
+        removeButtons(root)[0]!.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(deletes()).toHaveLength(1);
+
+      await settleWindow();
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 30,00');
+      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+    });
+
+    it('does not leave a stuck badge when the screen is left and mounted again during the window', async () => {
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removido');
+
+      await act(async () => {
+        root.unmount();
+      });
+      roots.splice(roots.indexOf(root), 1);
+      // O temporizador da tela antiga nao pode pintar nem lancar aviso depois de desmontada.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000);
+        await flushMicrotasks();
+      });
+
+      const again = await renderScreen();
+      expect(getAllText(again)).not.toContain('Mercado ficticio');
+      expect(getAllText(again)).not.toContain('Removido');
+      expect(getAllText(again)).not.toContain('Removendo…');
+      expect(getAllText(again)).toContain('Onibus ficticio');
+      expect(getAllText(again)).toContain('Cafe ficticio');
+      expect(getAllText(again)).toContain('R$ 30,00');
+      expect(removeButtons(again)).toHaveLength(2);
+      expect(removeButtons(again).every(button => button.props.disabled === false)).toBe(true);
+      expect(testState.alert).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('changing months while a confirmed removal still holds its space', () => {
+    const current = localMonth();
+    const previous = shiftMonth(current, -1);
+    const olderRow = { id: 'expense-old', description: 'Padaria do mes anterior', amount: 42, transactionDate: `${previous}-10`, category: 'FOOD' };
+
+    beforeEach(() => {
+      server.expenses = [];
+      server.monthly = {
+        [current]: [
+          { ...firstExpense, transactionDate: `${current}-24` },
+          { ...secondExpense, transactionDate: `${current}-23` },
+        ],
+        [previous]: [olderRow],
+      };
+    });
+
+    it('shows no Removido from the other month and frees the next month right away', async () => {
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(getAllText(root)).toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 10,00');
+
+      await act(async () => {
+        pressedByText(root, '‹').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).toContain(olderRow.description);
+      expect(getAllText(root)).toContain('R$ 42,00');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(getAllText(root)).not.toContain('Mercado ficticio');
+      const olderButtons = removeButtons(root);
+      expect(olderButtons).toHaveLength(1);
+      expect(olderButtons[0]!.props.disabled).toBe(false);
+
+      // O espaco inerte do mes anterior nao segura a remocao no mes novo.
+      await pressRemoveAt(root, 0);
+      expect(deletes()).toHaveLength(2);
+      expect(String(deletes()[1]![0])).toContain('/api/v1/finance/expenses/expense-old');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(previous));
+      expect(getAllText(root)).toContain('Padaria do mes anterior | 10/11/2026 · Alimentação | Removido | − R$ 42,00');
+      expect(getAllText(root)).toContain('R$ 0,00');
+
+      await settleWindow();
+      expect(getAllText(root)).not.toContain(olderRow.description);
+      expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
     });
   });
 });
