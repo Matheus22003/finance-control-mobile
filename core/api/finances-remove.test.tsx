@@ -81,6 +81,20 @@ function getAllText(root: Root): string {
     .replace(/\u00a0/g, ' ');
 }
 
+/** Texto da lista "Lançamentos do mês" na ordem em que foi desenhado (entre o título e a seção seguinte). */
+function transactionListText(root: Root): string {
+  const all = getAllText(root);
+  const title = 'Lançamentos do mês | ';
+  const start = all.indexOf(title);
+  const end = all.indexOf(' | Orçamento mensal', start);
+  return all.slice(start + title.length, end < 0 ? undefined : end);
+}
+
+/** Os nomes dados, na ordem em que aparecem na lista de lançamentos. */
+function transactionNamesInOrder(root: Root, names: string[]): string[] {
+  return transactionListText(root).split(' | ').filter(part => names.includes(part));
+}
+
 function removeButtons(root: Root): TestInstance[] {
   return root.container.queryAll(
     instance => instance.type === 'Pressable' && getTextContent(instance) === 'Remover',
@@ -750,6 +764,75 @@ describe('removing a transaction from the finances list', () => {
       await pressRemoveAt(root, 1);
       expect(deletes()).toHaveLength(2);
       expect(String(deletes()[1]![0])).toContain('/api/v1/finance/expenses/expense-2');
+    });
+
+    it('keeps the Removido line in its own position: removing the middle item does not move it to the top', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+
+      await pressRemoveAt(root, 1);
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-2');
+
+      // Durante a janela: Novo | Meio "Removido" | Velho. A linha confirmada fica entre as vizinhas,
+      // esmaecida e sem botao; nao salta para o topo nem empurra as outras.
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain(
+        'Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio | 22/12/2026 · Alimentação | − R$ 20,00 | Editar | Remover',
+      );
+      expect(transactionListText(root)).not.toContain('Removendo…');
+      expect(removeButtons(root)).toHaveLength(2);
+      expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
+      expect(getAllText(root)).toContain('R$ 143,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 143,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-3']);
+    });
+
+    it('keeps the Removido line in its own position: removing the last item does not put it above the newest', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+
+      await pressRemoveAt(root, 2);
+      expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-3');
+
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain(
+        'Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00 | Editar | Remover | Cafe ficticio | 22/12/2026 · Alimentação | Removido | − R$ 20,00',
+      );
+      expect(getAllText(root)).toContain('R$ 133,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 133,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-2']);
+    });
+
+    it('keeps the Removido line in its own position even when the reload returns before the window ends', async () => {
+      const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+
+      await pressRemoveAt(root, 1);
+      // A reconsulta pos-204 ja voltou sem o item; o espaco inerte continua no lugar original.
+      expect(expenseReads().length).toBeGreaterThanOrEqual(2);
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio');
+
+      const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
+      await act(async () => {
+        refreshControl.props.onRefresh?.();
+        await flushMicrotasks();
+      });
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(getAllText(root)).toContain('R$ 143,45');
+
+      await settleWindow();
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
     });
 
     it('keeps the inert space, the total and the lock when the person pulls to refresh during the window', async () => {
