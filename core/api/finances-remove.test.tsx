@@ -169,6 +169,11 @@ type Server = {
   expenses: LedgerRow[];
   /** Quando definido, o GET de despesas devolve só as linhas do mês pedido em `from`. */
   monthly: Record<string, LedgerRow[]> | null;
+  /** Orçamento por mês (GET /finance/budgets?month=); sem entrada, devolve o `budget` padrão. */
+  budgets: Record<string, {
+    referenceMonth: string; totalPlanned: number; totalSpent: number; totalRemaining: number;
+    categories: Array<{ category: string; name: string; planned: number; spent: number; remaining: number; usagePercentage: number }>;
+  }> | null;
   deleteGate: ReturnType<typeof createDeferred<Response>> | null;
 };
 
@@ -180,7 +185,7 @@ function rowIdFromUrl(url: string) {
 }
 
 function installServer() {
-  server = { expenses: [firstExpense, secondExpense], monthly: null, deleteGate: null };
+  server = { expenses: [firstExpense, secondExpense], monthly: null, budgets: null, deleteGate: null };
   fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (method === 'DELETE') {
@@ -202,7 +207,10 @@ function installServer() {
       return json(server.monthly[month] ?? []);
     }
     if (String(url).includes('/finance/incomes')) return json([]);
-    if (String(url).includes('/finance/budgets')) return json(budget);
+    if (String(url).includes('/finance/budgets')) {
+      const month = /[?&]month=(\d{4}-\d{2})/.exec(String(url))?.[1] ?? '';
+      return json(server.budgets?.[month] ?? budget);
+    }
     if (String(url).includes('/finance/goals')) return json([]);
     if (String(url).includes('/finance/recurring-transactions')) return json([]);
     if (String(url).includes('/finance/projections/cash-flow')) return json(projection);
@@ -1697,6 +1705,17 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
   function installMonthlyServer() {
     server.expenses = [];
     server.monthly = { [current]: [...currentRows], [previous]: [olderRow] };
+    // Orçamento por mês, como o BFF devolve em GET /finance/budgets?month=: cada mês com o seu gasto.
+    server.budgets = {
+      [current]: { ...budget, referenceMonth: current, totalPlanned: 500, totalSpent: 133.45, totalRemaining: 366.55, categories: [{ category: 'FOOD', name: 'Alimentação', planned: 500, spent: 133.45, remaining: 366.55, usagePercentage: 26.69 }] },
+      [previous]: { ...budget, referenceMonth: previous, totalPlanned: 400, totalSpent: 40, totalRemaining: 360, categories: [{ category: 'FOOD', name: 'Alimentação', planned: 400, spent: 40, remaining: 360, usagePercentage: 10 }] },
+    };
+  }
+
+  /** Trecho do cartão "Orçamento mensal" (entre o título e a seção seguinte). */
+  function budgetText(root: Root): string {
+    const text = getAllText(root);
+    return text.split('Orçamento mensal')[1]!.split('Metas financeiras')[0]!;
   }
 
   beforeEach(() => {
@@ -1763,12 +1782,20 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(listText(root)).toContain(`A lista e o total de ${formatMonth(previous)} não puderam ser atualizados agora.`);
     expect(testState.alert).toHaveBeenCalledWith('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
 
+    // O cartão "Orçamento mensal" também não mostra o gasto do mês anterior (o "terceiro número"
+    // do E4): o orçamento de novembro não veio, então é erro claro, não R$ 40,00 nem R$ 0,00.
+    expect(budgetText(root)).toContain(`Não foi possível atualizar o orçamento de ${formatMonth(previous)} agora.`);
+    expect(budgetText(root)).not.toContain('R$');
+    expect(budgetText(root)).not.toContain('Nenhum orçamento definido');
+    expect(all).not.toContain('R$ 133,45 gastos de R$ 500,00');
+
     // Fica assim (não "volta sozinho" para a lista antiga) enquanto a rede não voltar.
     await act(async () => { await vi.advanceTimersByTimeAsync(15000); await flushMicrotasks(); });
     expect(getAllText(root)).not.toContain('QA B16 Oito');
     expect(headerOf(root)).not.toContain(money(133.45));
+    expect(budgetText(root)).not.toContain('R$');
 
-    // "Tentar de novo" com a rede de volta carrega o mês novo: aí sim lista e total dele.
+    // "Tentar de novo" com a rede de volta carrega o mês novo: aí sim lista, total e orçamento dele.
     fetchMock.mockImplementation(baseFetch);
     await press(root, 'Tentar carregar os lançamentos de novo');
     const after = getAllText(root);
@@ -1777,6 +1804,30 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(listText(root)).toContain('QA B16 Oito');
     expect(listText(root)).not.toContain('Não foi possível carregar os lançamentos');
     expect(after).not.toContain('QA B16 Dois');
+    expect(budgetText(root)).toContain('R$ 40,00 gastos de R$ 400,00');
+    expect(budgetText(root)).not.toContain('R$ 133,45');
+  });
+
+  it('E2/E4: when only the budget read fails after a month switch, the card reports the error instead of the previous month spending', async () => {
+    const root = await renderScreen();
+    expect(budgetText(root)).toContain('R$ 133,45 gastos de R$ 500,00');
+    const baseFetch = fetchMock.getMockImplementation()! as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (((init as RequestInit | undefined)?.method ?? 'GET') === 'GET' && String(url).includes('/finance/budgets')) throw new TypeError('Network request failed');
+      return baseFetch(url, init);
+    });
+    await act(async () => {
+      pressedByText(root, '‹').props.onPress?.();
+      await flushMicrotasks();
+    });
+    // Lista e total do mês novo vieram; o orçamento não. O cartão não empresta o de dezembro nem finge "nenhum".
+    expect(headerOf(root)).toContain(formatMonth(previous));
+    expect(headerOf(root)).toContain(money(40));
+    expect(listText(root)).toContain('QA B16 Oito');
+    expect(budgetText(root)).toContain(`Não foi possível atualizar o orçamento de ${formatMonth(previous)} agora.`);
+    expect(budgetText(root)).not.toContain('R$ 133,45');
+    expect(budgetText(root)).not.toContain('R$ 40,00 gastos de R$ 400,00');
+    expect(budgetText(root)).not.toContain('Nenhum orçamento definido');
   });
 
   it('E2/E4 variant: a month with nothing to show after a failing load never borrows the other month list', async () => {
@@ -1862,8 +1913,9 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(after).not.toContain('QA B16 Um');
     expect(after).not.toContain('não sincronizou');
     expect(after).not.toContain('Pendências');
-    expect(after).toContain(money(123.45));
-    expect(after).not.toContain(money(133.45));
+    expect(headerOf(root)).toContain(money(123.45));
+    expect(headerOf(root)).not.toContain(money(133.45));
+    expect(listText(root)).not.toContain('QA B16 Um');
     // Não foi um "Removido" de 3 s: a remoção foi confirmada pela reconsulta, não por um toque agora.
     expect(after).not.toContain('Removido');
     expect(after).toContain('QA B16 Dois');
@@ -1876,7 +1928,7 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     const root = await renderScreen();
     await queueThenLoseResponse();
     expect(listText(root)).toContain('QA B16 Um | 23/12/2026 · Transporte | não sincronizou | − R$ 10,00');
-    expect(getAllText(root)).toContain(money(133.45));
+    expect(headerOf(root)).toContain(money(133.45));
     // Nada de "Removido" nem de total descontado: o item continua no servidor e na lista.
     expect(getAllText(root)).not.toContain('Removido');
     // Pendências com Tentar de novo / Descartar.
@@ -1884,7 +1936,7 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     // Reconsulta que acha o item (a fila segue com ele): a lista continua coerente com o servidor.
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
     expect(listText(root)).toContain('QA B16 Um | 23/12/2026 · Transporte | não sincronizou | − R$ 10,00');
-    expect(getAllText(root)).toContain(money(133.45));
+    expect(headerOf(root)).toContain(money(133.45));
     // Descartar uma remoção sem confirmação não afirma que o lançamento continua na lista.
     await press(root, 'Descartar: Remover: QA B16 Um');
     expect(getAllText(root)).toContain('A remoção deixa de ser tentada. Se o lançamento ainda existir no servidor, ele continua na sua lista.');

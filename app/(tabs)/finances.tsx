@@ -40,6 +40,11 @@ export default function Finances() {
   const [selectedMonth, setSelectedMonth] = useState(() => localMonth());
   const [entries, setEntries] = useState<Array<Income | Expense>>([]);
   const [budget, setBudgetState] = useState<MonthlyBudget | null>(null);
+  // O orçamento carregado é do mês em `budgetMonth`; se a leitura do mês selecionado falhar, o
+  // cartão não reaproveita o número do mês anterior (nem some como se não houvesse orçamento).
+  // O erro é guardado com o mês a que se refere.
+  const budgetMonth = useRef(selectedMonth);
+  const [budgetErrorMonth, setBudgetErrorMonth] = useState<string | null>(null);
   const [goals, setGoals] = useState<FinancialGoal[]>([]);
   const [recurring, setRecurring] = useState<RecurringTransaction[]>([]);
   const [projection, setProjection] = useState<CashFlowProjection | null>(null);
@@ -53,8 +58,9 @@ export default function Finances() {
   // A carga do mês selecionado falhou: a lista e o total daquele mês não são conhecidos. Em vez de
   // deixar as linhas do mês anterior sob o rótulo novo, as linhas antigas são descartadas e a tela
   // mostra o aviso de erro com a opção de tentar de novo. `entriesMonth` diz a que mês pertencem as
-  // linhas em `entries` (só são desenhadas quando batem com o mês selecionado).
-  const [loadError, setLoadError] = useState(false);
+  // linhas em `entries` (só são desenhadas quando batem com o mês selecionado); o erro é guardado
+  // com o mês a que se refere.
+  const [loadErrorMonth, setLoadErrorMonth] = useState<string | null>(null);
   const entriesMonth = useRef(selectedMonth);
   const [saving, setSaving] = useState(false);
   // Só existe uma remoção em andamento por vez (trava global): o item tocado continua no lugar,
@@ -108,15 +114,28 @@ export default function Finances() {
         });
         return next;
       });
-      setLoadError(false);
+      setLoadErrorMonth(null);
     } else if (entriesMonth.current !== selectedMonth) {
-      // As linhas em tela são de outro mês: sem a lista do mês selecionado, elas não podem ficar
-      // sob o rótulo novo. São descartadas junto com o total, e o aviso de erro assume o lugar da
-      // lista até uma carga dar certo. Falha no próprio mês mantém as linhas dele (só o alerta).
-      setLoadError(true);
+      // As linhas em tela são de outro mês (ou não há linhas): sem a lista do mês selecionado, elas
+      // não podem ficar sob o rótulo novo. São descartadas junto com o total, e o aviso de erro
+      // (do mês que falhou) assume o lugar da lista até uma carga dar certo. Falha no próprio mês
+      // mantém as linhas dele (só o alerta).
+      setLoadErrorMonth(selectedMonth);
       setEntries([]);
+      // As linhas foram descartadas: `entries` não pertence mais a mês nenhum até a próxima carga dar certo.
+      entriesMonth.current = '';
     }
-    if (budgetResult.status === 'fulfilled') setBudgetState(budgetResult.value);
+    if (budgetResult.status === 'fulfilled') {
+      budgetMonth.current = selectedMonth;
+      setBudgetState(budgetResult.value);
+      setBudgetErrorMonth(null);
+    } else if (budgetMonth.current !== selectedMonth) {
+      // Orçamento em tela é de outro mês e o do mês selecionado não veio: descarta o antigo e diz
+      // que não foi possível atualizar (em vez de mostrar o gasto do mês anterior ou "nenhum").
+      setBudgetState(null);
+      setBudgetErrorMonth(selectedMonth);
+      budgetMonth.current = '';
+    }
     if (goalsResult.status === 'fulfilled') setGoals(goalsResult.value);
     if (recurringResult.status === 'fulfilled') setRecurring(recurringResult.value);
     if (projectionResult.status === 'fulfilled') setProjection(projectionResult.value);
@@ -141,6 +160,19 @@ export default function Finances() {
   // carregado (ou a carga falhou), a lista não desenha `entries` de outro mês; criações locais da
   // fila do próprio mês continuam aparecendo porque vêm de `offline.items`.
   const monthReady = entriesMonth.current === selectedMonth;
+  const loadError = loadErrorMonth === selectedMonth;
+  const budgetReady = budgetMonth.current === selectedMonth;
+  const budgetError = budgetErrorMonth === selectedMonth;
+  // Conteúdo do cartão "Orçamento mensal": só o orçamento do próprio mês; erro claro quando a
+  // leitura daquele mês falhou; indicador enquanto o mês novo ainda não chegou.
+  const budgetSummary = budgetError
+    ? `Não foi possível atualizar o orçamento de ${formatMonth(selectedMonth)} agora. Tente novamente em instantes.`
+    : !budgetReady
+      ? null
+      : budget
+        ? `${money(budget.totalSpent)} gastos de ${money(budget.totalPlanned)}`
+        : 'Nenhum orçamento definido';
+  const budgetCategories = budgetReady && budget ? budget.categories : [];
   const rows = useMemo(
     () => buildFinanceRows(monthReady ? entries : [], offline.items, selectedMonth),
     [monthReady, entries, offline.items, selectedMonth],
@@ -360,7 +392,7 @@ export default function Finances() {
     <Pressable accessibilityRole="button" onPress={() => router.push('/import-pdf')} style={[s.cta, { backgroundColor: colors.primarySoft }]}><Text style={[s.ctaText, { color: colors.text }]}>Importar PDF</Text></Pressable>
     <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{loadError ? <View style={s.loadError}><Text accessibilityRole="alert" style={[s.name, { color: colors.text }]}>Não foi possível carregar os lançamentos</Text><Text style={[s.muted, { color: colors.textMuted }]}>A lista e o total de {formatMonth(selectedMonth)} não puderam ser atualizados agora. Verifique a conexão e tente de novo.</Text><Pressable accessibilityRole="button" accessibilityLabel="Tentar carregar os lançamentos de novo" onPress={() => { setLoading(true); void load(); }} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable></View> : displayRows.length ? displayRows.map(row => { const entry = row.entry; const expense = row.resource === 'expense'; const settled = row.settled === true; const failed = !settled && row.badge?.status === 'failed'; const tapped = !settled && removingIds.has(row.id); const badge = tapped ? { status: 'sending' as const, label: 'Removendo…' } : row.badge; const dimmed = tapped || (row.item?.op === 'delete' && row.item.status === 'sending'); if (settled) return <View key={row.key} style={[s.budgetRow, s.settledRow]}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.textMuted }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text><View style={[s.badge, s.badgeInline, { borderColor: colors.border, backgroundColor: colors.surfaceMuted }]}><Text style={[s.badgeText, { color: colors.textMuted }]}>Removido</Text></View></View><Text style={[s.amount, { color: colors.textMuted }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text></View>; const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending')); const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending'); return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: dimmed ? colors.textMuted : colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: dimmed ? colors.textMuted : expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={tapped ? `Removendo ${entry.description}` : `Remover ${entry.description}`} accessibilityState={{ disabled: busy }} disabled={busy} hitSlop={8} onPress={() => void removeEntry(row)}><Text style={[s.remove, { color: tapped ? colors.textMuted : colors.danger }, busy && s.removeDisabled]}>Remover</Text></Pressable> : null}</View>; }) : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
 
-    <SectionTitle title="Orçamento mensal" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[s.summary, { color: colors.text }]}>{budget ? `${money(budget.totalSpent)} gastos de ${money(budget.totalPlanned)}` : 'Nenhum orçamento definido'}</Text>{budget?.categories.map(item => <View key={item.category} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.spent)} / {money(item.planned)}</Text></View><Text style={[s.percent, { color: Number(item.usagePercentage) >= 100 ? colors.danger : colors.primary }]}>{Math.round(Number(item.usagePercentage))}%</Text><Pressable onPress={() => void deleteCategoryBudget(item.category)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Text style={[s.label, { color: colors.textMuted }]}>Definir limite por categoria</Text><View style={s.inline}>{<SelectChips values={categories} selected={budgetCategory} onSelect={setBudgetCategory} colors={colors} />}<TextInput value={budgetAmount} onChangeText={setBudgetAmount} keyboardType="decimal-pad" placeholder="0,00" placeholderTextColor={colors.textMuted} style={[s.smallInput, { color: colors.text, borderColor: colors.border }]} /></View><Button label="Salvar orçamento" onPress={() => void saveBudget()} colors={colors} disabled={saving} /></View>
+    <SectionTitle title="Orçamento mensal" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[s.summary, { color: colors.text }]}>{budgetSummary ?? 'Carregando orçamento do mês…'}</Text>{budgetCategories.map(item => <View key={item.category} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.spent)} / {money(item.planned)}</Text></View><Text style={[s.percent, { color: Number(item.usagePercentage) >= 100 ? colors.danger : colors.primary }]}>{Math.round(Number(item.usagePercentage))}%</Text><Pressable onPress={() => void deleteCategoryBudget(item.category)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Text style={[s.label, { color: colors.textMuted }]}>Definir limite por categoria</Text><View style={s.inline}>{<SelectChips values={categories} selected={budgetCategory} onSelect={setBudgetCategory} colors={colors} />}<TextInput value={budgetAmount} onChangeText={setBudgetAmount} keyboardType="decimal-pad" placeholder="0,00" placeholderTextColor={colors.textMuted} style={[s.smallInput, { color: colors.text, borderColor: colors.border }]} /></View><Button label="Salvar orçamento" onPress={() => void saveBudget()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Metas financeiras" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{goals.map(goal => <View key={goal.id} style={s.goal}><View style={s.inline}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{goal.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(goal.currentAmount)} de {money(goal.targetAmount)} · {Math.round(Number(goal.progressPercentage))}%</Text></View><Pressable onPress={() => void contribute(goal)}><Text style={[s.link, { color: colors.primary }]}>Aportar</Text></Pressable><Pressable onPress={() => void removeGoal(goal)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View><View style={[s.progress, { backgroundColor: colors.surfaceMuted }]}><View style={[s.progressFill, { backgroundColor: colors.primary, width: `${Math.min(100, Number(goal.progressPercentage))}%` }]} /></View></View>)}<Field placeholder="Nome da meta" value={goalName} onChangeText={setGoalName} colors={colors} /><Field placeholder="Valor alvo" value={goalAmount} onChangeText={setGoalAmount} keyboardType="decimal-pad" colors={colors} /><Button label="Criar meta" onPress={() => void saveGoal()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Recorrências" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{recurring.map(item => <View key={item.id} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.amount)} · {item.frequency === 'MONTHLY' ? 'Mensal' : item.frequency}</Text></View><Text style={[s.status, { color: item.active ? colors.positive : colors.textMuted }]}>{item.active ? 'Ativa' : 'Pausada'}</Text><Pressable onPress={() => void toggleRecurring(item)}><Text style={[s.link, { color: colors.primary }]}>{item.active ? 'Pausar' : 'Ativar'}</Text></Pressable><Pressable onPress={() => void removeRecurring(item)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Field placeholder="Descrição da recorrência" value={recurringDescription} onChangeText={setRecurringDescription} colors={colors} /><Field placeholder="Valor mensal" value={recurringAmount} onChangeText={setRecurringAmount} keyboardType="decimal-pad" colors={colors} /><Button label="Criar recorrência mensal" onPress={() => void saveRecurring()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Projeção de caixa" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{projection ? <><Text style={[s.summary, { color: colors.text }]}>Saldo projetado: {money(projection.projectedCumulativeBalance)}</Text>{projection.items.slice(0, 6).map(item => <View key={item.referenceMonth} style={s.budgetRow}><Text style={[s.name, { color: colors.text }]}>{formatMonth(item.referenceMonth)}</Text><Text style={[s.muted, { color: Number(item.projectedNet) >= 0 ? colors.positive : colors.danger }]}>{money(item.projectedNet)}</Text></View>)}</> : <ActivityIndicator color={colors.primary} />}</View>
