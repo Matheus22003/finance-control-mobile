@@ -20,8 +20,6 @@ export type FinanceRow = {
   badge?: { status: OfflineSyncStatus; label: string };
   /** Edição com conflito: a linha mostra o que está no servidor e abre a comparação ao tocar. */
   conflict?: boolean;
-  /** Espaço inerte "Removido": a remoção foi confirmada e a linha só ocupa o lugar até a janela acabar. */
-  settled?: boolean;
 };
 
 export function monthOfDate(isoDate: string): string {
@@ -41,10 +39,13 @@ function localEntryFromUpdate(item: OfflineUpdateItem, original: Income | Expens
 
 /**
  * Linhas que a tela de Finanças mostra no mês: lançamentos do servidor (que já vêm filtrados pelo
- * mês selecionado) menos os que têm remoção aguardando ou em envio, mais as criações ainda locais
- * daquele mês, com o estado de sincronização. Uma edição ainda não enviada aparece com o conteúdo
- * novo e o selo; uma edição com conflito mostra o que está no servidor e sinaliza o conflito.
- * Uma remoção que falhou devolve o lançamento à lista com o selo.
+ * mês selecionado) menos os que têm remoção aguardando ou em envio (a remoção discreta já tirou
+ * a linha da lista; ela só volta se a fila falhar), mais as criações ainda locais daquele mês,
+ * com o estado de sincronização. Uma edição ainda não enviada aparece com o conteúdo novo e o
+ * selo; uma edição com conflito mostra o que está no servidor e sinaliza o conflito.
+ * As remoções `pending`/`sending` já não desenham a linha do servidor. A que falhou sem conflito
+ * (o servidor recusou ou a resposta se perdeu) volta à lista com o selo "não sincronizou"; a que
+ * está em conflito (409) mantém a linha com o selo "conflito".
  */
 export function buildFinanceRows(serverEntries: Array<Income | Expense>, items: OfflineItem[], month: string): FinanceRow[] {
   const deletions = new Map<string, OfflineDeleteItem>();
@@ -69,6 +70,8 @@ export function buildFinanceRows(serverEntries: Array<Income | Expense>, items: 
   }
   for (const entry of serverEntries) {
     const deletion = deletions.get(entry.id);
+    // Remoção na fila (aguardando/enviando): a linha saiu da lista e vive só em Pendências.
+    if (deletion && deletion.status !== 'failed') continue;
     const resource: OfflineResource = isExpense(entry) ? 'expense' : 'income';
     const row: FinanceRow = { key: `server:${entry.id}`, id: entry.id, local: false, resource, entry };
     const update = updates.get(entry.id);
@@ -84,12 +87,11 @@ export function buildFinanceRows(serverEntries: Array<Income | Expense>, items: 
       }
     }
     if (deletion) {
-      // A remoção ainda aguardando/enviando não esconde a linha: ela continua no lugar com o
-      // selo do estado (é para isso que serve o estado da fila). Confirmada, sai da fila e a
-      // tela mostra o espaço inerte "Removido". Só a que falhou volta a ser ação nas Pendências.
+      // Só a remoção que falhou volta a aparecer: em conflito (409) mantém a linha do servidor
+      // marcada, sem conflito (servidor recusou ou sem resposta) volta com o selo "não sincronizou".
       row.item = deletion;
       row.conflict = deletion.errorKind === 'conflict';
-      row.badge = row.conflict ? { status: 'failed', label: 'conflito' } : { status: deletion.status, label: offlineStatusLabel[deletion.status] };
+      row.badge = row.conflict ? { status: 'failed', label: 'conflito' } : { status: 'failed', label: 'não sincronizou' };
     }
     rows.push(row);
   }

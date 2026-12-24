@@ -252,15 +252,6 @@ async function pressRemoveAt(root: Root, index: number) {
   });
 }
 
-/** Deixa passar o tempo da janela de proteção do Remover; a linha confirmada só então sai. */
-async function settleWindow(ms = 3000) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-    await flushMicrotasks();
-  });
-}
-
-
 const money = (value: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value).replace(/\u00a0/g, ' ');
 
 /** Botões acionáveis (Pressable) pelo texto visível ou pelo rótulo de acessibilidade. */
@@ -290,10 +281,17 @@ async function press(root: Root, text: string, index = 0) {
   });
 }
 
-/** Trecho da lista "Lançamentos do mês" (entre o título e a seção seguinte). */
+/** Trecho da lista "Lançamentos do mês": entre o título e o cartão de Pendências (ou a seção seguinte). */
 function listText(root: Root): string {
   const text = getAllText(root);
-  return text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+  const afterTitle = text.split('Lançamentos do mês')[1]!;
+  const cut = afterTitle.search(/ \| (Pendências \(|Orçamento mensal)/);
+  return cut < 0 ? afterTitle : afterTitle.slice(0, cut);
+}
+
+/** Texto visível da lista de lançamentos (o cartão de Pendências fica fora). */
+function textOfListWithout(root: Root): string {
+  return listText(root);
 }
 
 function localCreate(overrides: Partial<Extract<OfflineItem, { op: 'create' }>> = {}): OfflineItem {
@@ -325,17 +323,14 @@ function pendingDelete(overrides: Partial<Extract<OfflineItem, { op: 'delete' }>
   };
 }
 
-/** A linha da lista em que o valor aparece com o selo de removendo do toque (em voo). */
-function inFlightRemoveBadge(root: Root): string | undefined {
-  return listText(root).split(' | ').find(part => part === 'Removendo…');
-}
-
-describe('removal with the offline queue: protection window and coherence (rebased #46/#47/#48)', () => {
+describe('discreet removal: immediate exit, invisible guard, failure brings the item back', () => {
   // A fila de verdade (core/offline/controller) é testada em controller.test.ts e offline-context.test.tsx.
   // Aqui a tela fala com a fila pelo contexto; este mock faz o papel da fila no nível da tela:
-  // chama o "servidor" (gate), tira o lançamento da lista do servidor quando confirma e deixa o
-  // item como "não sincronizou" na fila quando o servidor recusa.
-  const failureMessage = 'O servidor recusou a remoção. O lançamento continua na sua lista; toque em Tentar de novo ou Descartar.';
+  // chama o "servidor", tira o lançamento da lista do servidor quando confirma e deixa o item como
+  // "não sincronizou" na fila quando o servidor recusa. A saída e o retorno da lista são da tela.
+  const failureReason = 'O servidor recusou a remoção. O lançamento continua na sua lista; toque em Tentar de novo ou Descartar.';
+  /** O aviso único nomeia o lançamento e repete o texto em português da fila. */
+  const failureMessage = `Mercado ficticio: ${failureReason}`;
   let deleteDeferred: ReturnType<typeof createDeferred<'done' | 'failed'>> | null = null;
 
   function installQueue() {
@@ -364,7 +359,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
           status: 'failed',
           attempts: 1,
           errorKind: 'terminal',
-          error: failureMessage,
+          error: failureReason,
         })],
       });
       return 'failed';
@@ -402,7 +397,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
     vi.unstubAllGlobals();
   });
 
-  it('keeps the tapped item in place with a Removendo badge and unchanged total until the server confirms', async () => {
+  it('takes the tapped row out at the same instant and drops the total, with no badge, no disabled button and no dimming; the queue call is the same as before', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
     expect(getAllText(root)).toContain('Mercado ficticio');
@@ -411,265 +406,257 @@ describe('removal with the offline queue: protection window and coherence (rebas
 
     await pressRemoveAt(root, 0);
 
-    expect(removedIds()).toEqual(['expense-1']);
+    // Saída imediata: a linha some e o total cai neste quadro, sem selo nenhum.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+    expect(getAllText(root)).not.toContain('R$ 133,45');
+    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).not.toContain('Removido');
+    // Os outros botões não mudam de aparência nem de estado.
+    const others = removeButtons(root);
+    expect(others).toHaveLength(1);
+    expect(others[0]!.props.disabled).toBeUndefined();
+    expect(others[0]!.props.accessibilityState).toBeUndefined();
+    expect(others[0]!.props.style).toBeUndefined();
+    expect(others[0]!.props.hitSlop).toBe(8);
+    // O contrato de envio é o de sempre: mesmo removeEntry, mesma assinatura, mesmo updatedAt.
+    expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
     expect(testState.offline.removeEntry).toHaveBeenCalledWith('expense', 'expense-1', { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24' }, '2026-12-24T10:00:00Z');
-    expect(getAllText(root)).toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Removendo…');
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    expect(getAllText(root)).toContain('R$ 133,45');
+    expect(removedIds()).toEqual(['expense-1']);
+    expect(testState.alert).not.toHaveBeenCalled();
+
+    // Enquanto está na fila: a linha não volta e o total já está só com o que ficou.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+    expect(getAllText(root)).toContain('Pendências (1)');
+    expect(getAllText(root)).toContain('Remover: Mercado ficticio');
+    expect(getAllText(root)).toContain('aguardando sincronizar');
+    // A lista não duplica o item em Pendências: o nome do lançamento aparece na linha das
+    // Pendências ("Remover: Mercado ficticio"), não como linha ativa do mês.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(testState.alert).not.toHaveBeenCalled();
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-
-    // Confirmado: a linha vira espaço inerte "Removido", sem botão acionável, e o total já não a inclui.
-    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
-    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).not.toContain('Pendências');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
     expect(removeButtons(root)).toHaveLength(1);
-    expect(removeButtons(root)[0]!.props.disabled).toBe(true);
+    expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
+    expect(removedIds()).toEqual(['expense-1']);
+    expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
     expect(testState.alert).not.toHaveBeenCalled();
-
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).not.toContain('Removido');
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    expect(removeButtons(root)).toHaveLength(1);
-    expect(removeButtons(root)[0]!.props.disabled).toBe(false);
   });
 
-  it('restores the item and explains the failure when the server refuses the delete', async () => {
+  it('restores the item in its original position with the total restored and a single notice when the server refuses the delete', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
+    const names = ['Mercado ficticio', 'Onibus ficticio'];
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
 
     await pressRemoveAt(root, 0);
-    expect(getAllText(root)).toContain('Removendo…');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
 
     await act(async () => {
       deleteDeferred!.resolve('failed');
       await flushMicrotasks();
     });
 
+    // De volta na posição original, no total, com o selo da fila e as ações nas Pendências.
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
     expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | não sincronizou | − R$ 123,45');
     expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 133,45');
     expect(getAllText(root)).not.toContain('Removendo…');
     expect(getAllText(root)).not.toContain('Removido');
-    expect(getAllText(root)).toContain('R$ 133,45');
-    expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+    expect(getAllText(root)).toContain('Pendências (1)');
+    expect(getAllText(root)).toContain('Tentar de novo');
+    // A linha com falha não oferece Editar/Remover na lista: as ações ficam nas Pendências.
+    expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
+    expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
+    const other = pressables(root, 'Remover Onibus ficticio')[0]!;
+    expect(other.props.disabled).toBeUndefined();
+    // Um único aviso, em português, com o texto do erro da fila.
     expect(testState.alert).toHaveBeenCalledOnce();
     expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', failureMessage);
   });
 
-  it('sends a single delete request when the person taps Remover twice on the same item', async () => {
+  it('restores the middle item to its exact original place when the server refuses the delete', async () => {
+    const thirdExpense = { id: 'expense-3', description: 'Cafe ficticio', amount: 20, transactionDate: '2026-12-22', category: 'FOOD' };
+    server.expenses = [firstExpense, secondExpense, thirdExpense];
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
-    const button = removeButtons(root)[0]!;
+    const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
+
+    await pressRemoveAt(root, 1);
+    expect(removedIds()).toEqual(['expense-2']);
+    expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+    expect(getAllText(root)).toContain('R$ 143,45');
 
     await act(async () => {
-      button.props.onPress?.();
-      button.props.onPress?.();
+      deleteDeferred!.resolve('failed');
       await flushMicrotasks();
     });
-
-    expect(removedIds()).toEqual(['expense-1']);
-
-    await act(async () => {
-      deleteDeferred!.resolve('done');
-      await flushMicrotasks();
-    });
-
-    expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).not.toContain('Removendo…');
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    expect(testState.alert).not.toHaveBeenCalled();
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
+    expect(getAllText(root)).toContain('R$ 153,45');
+    expect(getAllText(root)).toContain('não sincronizou');
+    expect(testState.alert).toHaveBeenCalledOnce();
   });
 
-  it('two rapid taps on Remover of the first item send exactly one request and leave the neighbor intact (b14 defect)', async () => {
+  it('never calls the queue twice when Remover is tapped twice before the screen re-renders, and the neighbor stays intact', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
     const first = removeButtons(root)[0]!;
-    const second = removeButtons(root)[1]!;
+    const neighbor = removeButtons(root)[1]!;
 
-    // O primeiro toque desabilita o Remover de todos os itens e o item tocado não sai do lugar.
     await act(async () => {
       first.props.onPress?.();
-      await flushMicrotasks(2);
-    });
-    expect(getAllText(root)).toContain('Mercado ficticio');
-    expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
-
-    // O segundo toque chega antes de a fila confirmar. Mesmo invocando os handlers à força
-    // (o do item tocado, que já virou linha com selo sem botão, e o do vizinho), nada é emitido.
-    await act(async () => {
       first.props.onPress?.();
-      second.props.onPress?.();
-      removeButtons(root).forEach(button => button.props.onPress?.());
+      neighbor.props.onPress?.();
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    expect(getAllText(root)).toContain('R$ 133,45');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).not.toContain('Removendo…');
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Onibus ficticio');
     expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
   });
 
-  it('four or five quick taps at the same spot emit a single request', async () => {
+  it('five quick taps at the same spot with a slow server emit a single request', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
     const tapped = removeButtons(root)[0]!;
 
     await act(async () => {
-      for (let tap = 0; tap < 5; tap += 1) tapped.props.onPress?.();
+      for (let n = 0; n < 5; n += 1) tapped.props.onPress?.();
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).toContain('Removendo…');
-    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
   });
 
-  it('rapid taps on different rows while one removal is pending emit a single request', async () => {
+  it('taps on another row during the invisible window are ignored, and the neighbor button looked normal all along', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
 
+    await pressRemoveAt(root, 0);
+    expect(removedIds()).toEqual(['expense-1']);
+    // A linha que subiu para o pixel do botão: visual e semanticamente normal.
+    const neighborBefore = removeButtons(root)[0]!;
+    expect(neighborBefore.props.disabled).toBeUndefined();
+    expect(neighborBefore.props.accessibilityState).toBeUndefined();
+    expect(neighborBefore.props.accessibilityLabel).toBe('Remover Onibus ficticio');
+    expect(neighborBefore.props.hitSlop).toBe(8);
+
+    // 1 s depois do primeiro toque (dentro da janela), a força no Remover do vizinho: ignorado.
     await act(async () => {
-      removeButtons(root)[0]!.props.onPress?.();
-      await flushMicrotasks(2);
-    });
-    // Captura os botões ainda visíveis agora (o do item em envio já virou linha com selo sem botão).
-    const remaining = removeButtons(root);
-    await act(async () => {
-      remaining[0]!.props.onPress?.();
-      remaining[remaining.length - 1]!.props.onPress?.();
+      await vi.advanceTimersByTimeAsync(1000);
+      neighborBefore.props.onPress?.();
+      removeButtons(root).forEach(button => button.props.onPress?.());
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    // O selo fica só no item tocado, ainda no lugar; o vizinho nunca entrou em remoção.
-    expect(getAllText(root).match(/Removendo…/g)).toHaveLength(1);
-    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removendo… | − R$ 123,45');
-    expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-
     expect(removedIds()).toEqual(['expense-1']);
-    expect(getAllText(root)).not.toContain('Removendo…');
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
     expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
-  });
-
-  it('releases the lock after the protection window so the next item can be removed normally', async () => {
-    deleteDeferred = createDeferred<'done' | 'failed'>();
-    const root = await renderScreen();
-
-    await pressRemoveAt(root, 0);
-    await act(async () => {
-      deleteDeferred!.resolve('done');
-      await flushMicrotasks();
-    });
-    // Ainda no espaço inerte: o vizinho está desabilitado e um toque à força não dispara remoção.
-    expect(getAllText(root)).toContain('Removido');
-    await act(async () => {
-      removeButtons(root)[0]!.props.onPress?.();
-      await flushMicrotasks();
-    });
-    expect(removedIds()).toEqual(['expense-1']);
-
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('R$ 10,00');
-
-    deleteDeferred = createDeferred<'done' | 'failed'>();
-    await pressRemoveAt(root, 0);
-    expect(removedIds()).toEqual(['expense-1', 'expense-2']);
-    expect(getAllText(root)).toContain('Onibus ficticio');
-    expect(getAllText(root)).toContain('Removendo…');
-
-    await act(async () => {
-      deleteDeferred!.resolve('done');
-      await flushMicrotasks();
-    });
-    expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00');
-    expect(getAllText(root)).toContain('R$ 0,00');
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Onibus ficticio');
-    expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
-  it('keeps the item, the badge and the total coherent when a reload happens while the removal is pending', async () => {
+  it('releases the invisible guard after the window so the next item can be removed normally', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
 
     await pressRemoveAt(root, 0);
-    expect(getAllText(root)).toContain('Removendo…');
+    await act(async () => {
+      deleteDeferred!.resolve('done');
+      await flushMicrotasks();
+    });
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+    // Ainda na janela (2,9 s): o toque no próximo é ignorado em silêncio.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2900);
+      removeButtons(root)[0]!.props.onPress?.();
+      await flushMicrotasks();
+    });
+    expect(removedIds()).toEqual(['expense-1']);
+    // Depois de 3 s do toque aceito: o próximo item volta a ser removível normalmente.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    deleteDeferred = createDeferred<'done' | 'failed'>();
+    await pressRemoveAt(root, 0);
+    expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+    expect(textOfListWithout(root)).not.toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 0,00');
 
+    await act(async () => {
+      deleteDeferred!.resolve('done');
+      await flushMicrotasks();
+    });
+    expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
+    expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+    expect(testState.alert).not.toHaveBeenCalled();
+  });
+
+  it('keeps the row hidden and the total coherent when a reload or pull-to-refresh still returns the item during the removal', async () => {
+    deleteDeferred = createDeferred<'done' | 'failed'>();
+    const root = await renderScreen();
+
+    await pressRemoveAt(root, 0);
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+
+    // O servidor ainda devolve o item (a remoção não chegou lá); a cópia local é substituída,
+    // mas a linha tocada continua fora da lista e do total.
     const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
     await act(async () => {
       refreshControl.props.onRefresh?.();
       await flushMicrotasks();
     });
-
-    expect(getAllText(root)).toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Removendo…');
-    expect(getAllText(root)).toContain('R$ 133,45');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
     expect(removedIds()).toEqual(['expense-1']);
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-    // O espaço inerte continua segurando o lugar mesmo que uma reconsulta traga o servidor sem o item.
-    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
-    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
-
-    await act(async () => {
-      refreshControl.props.onRefresh?.();
-      await flushMicrotasks();
-    });
-    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
-    expect(getAllText(root)).toContain('R$ 10,00');
-
-    await settleWindow();
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
   });
 
-  describe('switching months while a removal is pending', () => {
+  describe('switching months while a removal is in flight', () => {
     const current = localMonth();
     const previous = shiftMonth(current, -1);
     const currentRows = [
@@ -687,7 +674,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
       return expenseReads().slice(count).map(([url]) => String(url));
     }
 
-    it('keeps the list and the label on the month now selected after the server confirms, and the old month does not overwrite it', async () => {
+    it('leaves the new month list clean when the item of the old month is confirmed, and the old month does not overwrite it', async () => {
       deleteDeferred = createDeferred<'done' | 'failed'>();
       const root = await renderScreen();
       expect(getAllText(root)).toContain(formatMonth(current));
@@ -695,7 +682,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(getAllText(root)).not.toContain(olderRow.description);
 
       await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removendo…');
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
       expect(removedIds()).toEqual(['expense-1']);
 
       await act(async () => {
@@ -708,7 +695,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(listText(root)).not.toContain('Mercado ficticio');
       expect(listText(root)).not.toContain('Onibus ficticio');
       expect(getAllText(root)).toContain('R$ 42,00');
-      expect(listText(root)).not.toContain('Removendo…');
+      expect(getAllText(root)).not.toContain('Removendo…');
 
       const readsBeforeConfirm = expenseReads().length;
       await act(async () => {
@@ -739,8 +726,7 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(getAllText(root)).toContain('Onibus ficticio');
       expect(getAllText(root)).toContain('R$ 10,00');
       expect(getAllText(root)).not.toContain(olderRow.description);
-      // A trava não ficou presa no mês que voltou.
-      expect(removeButtons(root)[0]!.props.disabled).toBe(false);
+      expect(removeButtons(root).every(button => button.props.disabled === undefined)).toBe(true);
     });
 
     it('shows the failure notice while the other month is on screen and does not bring the old month list back', async () => {
@@ -768,31 +754,29 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(getAllText(root)).toContain(olderRow.description);
       expect(listText(root)).not.toContain('Mercado ficticio');
       expect(listText(root)).not.toContain('Onibus ficticio');
-      expect(listText(root)).not.toContain('Removendo…');
       expect(getAllText(root)).not.toContain('Removido');
       expect(getAllText(root)).toContain('R$ 42,00');
       expect(readsSince(readsBeforeConfirm).some(url => url.includes(`from=${current}-01`))).toBe(false);
 
-      // Ao voltar para o mês de origem, o lançamento que falhou continua lá, com o selo da fila.
+      // Ao voltar para o mês de origem, o lançamento que falhou continua lá, na posição original, com o selo da fila.
       await act(async () => {
         pressedByText(root, '›').props.onPress?.();
         await flushMicrotasks();
       });
       expect(getAllText(root)).toContain(formatMonth(current));
-      expect(getAllText(root)).toContain('Mercado ficticio');
-      expect(getAllText(root)).toContain('não sincronizou');
-      expect(getAllText(root)).toContain('Onibus ficticio');
+      expect(listText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | não sincronizou | − R$ 123,45');
+      expect(listText(root)).toContain('Onibus ficticio');
       expect(getAllText(root)).toContain('R$ 133,45');
       expect(getAllText(root)).not.toContain('Removendo…');
-      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+      expect(removeButtons(root).every(button => button.props.disabled === undefined)).toBe(true);
     });
   });
 
-  describe('burst of taps after the server confirms quickly (b15 D2 defect)', () => {
+  describe('burst of taps at the same pixel with a fast server (b15 D2 defect, now protected by an invisible window)', () => {
     const thirdExpense = { id: 'expense-3', description: 'Cafe ficticio', amount: 20, transactionDate: '2026-12-22', category: 'FOOD' };
-    // Total dos tres: R$ 153,45. Removido so o primeiro (R$ 123,45), a lista fica com os dois
-    // vizinhos e o total em R$ 30,00. No defeito do b15, os toques seguintes levavam tambem
-    // os vizinhos e o total caia para R$ 20,00 ou menos.
+    // Total dos três: R$ 153,45. Removido só o primeiro (R$ 123,45), a lista fica com os dois
+    // vizinhos e o total em R$ 30,00. No defeito do b15, os toques seguintes levavam também os
+    // vizinhos e o total caía para R$ 20,00 ou menos.
     beforeEach(() => {
       server.expenses = [firstExpense, secondExpense, thirdExpense];
       deleteDeferred = null;
@@ -804,127 +788,102 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(removeButtons(root)).toHaveLength(3);
 
       // O servidor confirma em ms (gate nulo). O mesmo ponto da tela é batido 5 vezes a cada 0,5 s.
-      // 1º toque: remoção confirmada; a linha vira o espaço inerte "Removido", sem botão.
+      // 1º toque: a linha sai no mesmo quadro; o vizinho sobe para o mesmo pixel, e os toques 2–5
+      // (forçados no handler do vizinho, mais severo que o toque real) caem na janela invisível.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
         removeButtons(root)[0]?.props.onPress?.();
         await flushMicrotasks();
       });
       expect(removedIds()).toEqual(['expense-1']);
-      expect(getAllText(root)).toContain('Removido');
-      // Sem o espaço inerte, a linha já teria saído e este ponto passaria a ser o "Remover" do
-      // vizinho que subiu. O teste força o handler desse vizinho (mais severo que o toque real,
-      // que bateria numa linha sem botão): nada pode ser emitido enquanto o espaço estiver lá.
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+      expect(textOfListWithout(root)).toContain('Onibus ficticio');
+      expect(textOfListWithout(root)).toContain('Cafe ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
       expect(removeButtons(root)).toHaveLength(2);
-      for (let tap = 2; tap <= 5; tap += 1) {
+      for (let n = 2; n <= 5; n += 1) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(500);
           removeButtons(root)[0]?.props.onPress?.();
           await flushMicrotasks();
         });
         expect(removedIds()).toEqual(['expense-1']);
-        expect(getAllText(root)).toContain('Removido');
-        expect(getAllText(root)).toContain('Onibus ficticio');
+        expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+        expect(textOfListWithout(root)).toContain('Onibus ficticio');
+        expect(textOfListWithout(root)).toContain('Cafe ficticio');
         expect(getAllText(root)).toContain('R$ 30,00');
       }
-      expect(testState.alert).not.toHaveBeenCalled();
-
-      await settleWindow();
       expect(removedIds()).toEqual(['expense-1']);
-      expect(getAllText(root)).not.toContain('Mercado ficticio');
       expect(getAllText(root)).not.toContain('Removido');
-      expect(getAllText(root)).toContain('Onibus ficticio');
-      expect(getAllText(root)).toContain('Cafe ficticio');
-      expect(getAllText(root)).toContain('R$ 30,00');
+      expect(testState.alert).not.toHaveBeenCalled();
+      // Nenhum selo e nenhum botão travado em nenhum momento da rajada.
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(removeButtons(root).every(button => button.props.disabled === undefined && button.props.accessibilityState === undefined)).toBe(true);
       expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
     });
 
-    it('taps on another row right after the confirmation are ignored during the protection window', async () => {
+    it('taps on another row right after the first tap are ignored during the invisible window, then the next item is removable', async () => {
       const root = await renderScreen();
       await pressRemoveAt(root, 0);
-      // A remoção ja foi confirmada e a linha tocada virou espaco inerte; toques em outra linha
-      // (a que subiu ou a de baixo) nao podem disparar nada enquanto o espaco estiver la.
-      expect(getAllText(root)).toContain('Removido');
-      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(removedIds()).toEqual(['expense-1']);
+      expect(getAllText(root)).not.toContain('Removido');
 
-      for (let tap = 0; tap < 3; tap += 1) {
+      for (let n = 0; n < 3; n += 1) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(400);
           const buttons = removeButtons(root);
+          buttons.forEach(button => {
+            expect(button.props.disabled).toBeUndefined();
+            expect(button.props.accessibilityState).toBeUndefined();
+          });
           buttons[0]?.props.onPress?.();
           buttons[buttons.length - 1]?.props.onPress?.();
           await flushMicrotasks();
         });
       }
       expect(removedIds()).toEqual(['expense-1']);
-      expect(getAllText(root)).toContain('Removido');
-
-      await settleWindow();
-      expect(removedIds()).toEqual(['expense-1']);
-      expect(getAllText(root)).not.toContain('Mercado ficticio');
-      expect(getAllText(root)).toContain('Onibus ficticio');
-      expect(getAllText(root)).toContain('Cafe ficticio');
       expect(getAllText(root)).toContain('R$ 30,00');
-      expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
-    });
 
-    it('after the window the next item is removable again and a single tap removes only it', async () => {
-      const root = await renderScreen();
-      await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removido');
-      await settleWindow();
-
-      expect(getAllText(root)).not.toContain('Mercado ficticio');
-      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
-      deleteDeferred = createDeferred<'done' | 'failed'>();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1800); });
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1', 'expense-2']);
-      expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | Removendo… | − R$ 10,00');
-      expect(getAllText(root)).toContain('Cafe ficticio');
-      expect(getAllText(root)).toContain('R$ 30,00');
-
-      await act(async () => {
-        deleteDeferred!.resolve('done');
-        await flushMicrotasks();
-      });
-      await settleWindow();
-      expect(getAllText(root)).not.toContain('Onibus ficticio');
-      expect(getAllText(root)).toContain('Cafe ficticio');
       expect(getAllText(root)).toContain('R$ 20,00');
       expect(server.expenses.map(item => item.id)).toEqual(['expense-3']);
     });
 
-    it('keeps the total coherent with what is visible during the window and after it', async () => {
+    it('keeps the total coherent with what is visible during and after the removal', async () => {
       const root = await renderScreen();
       expect(getAllText(root)).toContain('R$ 153,45');
 
       await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removido');
-      expect(getAllText(root)).toContain('Mercado ficticio');
-      // O item ainda ocupa a linha, mas ja aparece marcado como removido e nao soma no total.
-      expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+      expect(textOfListWithout(root)).toContain('Onibus ficticio');
+      expect(textOfListWithout(root)).toContain('Cafe ficticio');
       expect(getAllText(root)).toContain('R$ 30,00');
+      expect(getAllText(root)).not.toContain('R$ 153,45');
 
-      await settleWindow();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
       expect(getAllText(root)).not.toContain('Mercado ficticio');
       expect(getAllText(root)).not.toContain('Removido');
       expect(getAllText(root)).toContain('R$ 30,00');
     });
 
-    it('restores the item with a single notice when the server refuses the delete during a burst', async () => {
+    it('restores the item to its original position with a single notice when the server refuses the delete during a burst', async () => {
       deleteDeferred = createDeferred<'done' | 'failed'>();
       const root = await renderScreen();
+      const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
 
       const tapped = removeButtons(root)[0]!;
       await act(async () => {
         tapped.props.onPress?.();
         await flushMicrotasks();
       });
-      expect(getAllText(root)).toContain('Removendo…');
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+      expect(getAllText(root)).toContain('R$ 30,00');
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
-        // O ponto do vizinho que subiu (a linha tocada já está sem botão): nada pode sair.
+        // O ponto do vizinho que subiu (dentro da janela): nada pode sair.
         removeButtons(root)[0]!.props.onPress?.();
         await flushMicrotasks();
       });
@@ -934,6 +893,8 @@ describe('removal with the offline queue: protection window and coherence (rebas
         deleteDeferred!.resolve('failed');
         await flushMicrotasks();
       });
+      // De volta na posição original, no total, com o selo e um único aviso.
+      expect(transactionNamesInOrder(root, names)).toEqual(names);
       expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | não sincronizou | − R$ 123,45');
       expect(getAllText(root)).not.toContain('Removendo…');
       expect(getAllText(root)).not.toContain('Removido');
@@ -943,124 +904,92 @@ describe('removal with the offline queue: protection window and coherence (rebas
       // A linha que falhou não oferece Editar/Remover na lista: as ações ficam nas Pendências.
       expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
       expect(removeButtons(root)).toHaveLength(2);
-      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+      expect(removeButtons(root).every(button => button.props.disabled === undefined)).toBe(true);
 
-      // Restaurado, o item seguinte ja pode ser removido normalmente.
+      // Passada a janela, o item seguinte já pode ser removido normalmente.
       deleteDeferred = createDeferred<'done' | 'failed'>();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2600); });
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1', 'expense-2']);
     });
 
-    it('keeps the Removido line in its own position: removing the middle item does not move it to the top', async () => {
+    it('removing the middle item takes only it out, keeps the order of the others and the total without it', async () => {
       const root = await renderScreen();
       const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
+      expect(transactionNamesInOrder(root, names)).toEqual(names);
 
       await pressRemoveAt(root, 1);
       expect(removedIds()).toEqual(['expense-2']);
 
-      // Durante a janela: Novo | Meio "Removido" | Velho. A linha confirmada fica entre as vizinhas,
-      // esmaecida e sem botao; nao salta para o topo nem empurra as outras.
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
-      expect(transactionListText(root)).toContain(
-        'Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio | 22/12/2026 · Alimentação | − R$ 20,00 | Editar | Remover',
-      );
+      // Saída imediata: Novo | Velho. Sem linha esmaecida, sem selo, sem espaço reservado.
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
       expect(transactionListText(root)).not.toContain('Removendo…');
       expect(removeButtons(root)).toHaveLength(2);
-      expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
+      expect(removeButtons(root).every(button => button.props.disabled === undefined)).toBe(true);
       expect(getAllText(root)).toContain('R$ 143,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-3']);
 
-      await settleWindow();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
       expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
       expect(transactionListText(root)).not.toContain('Removido');
       expect(getAllText(root)).toContain('R$ 143,45');
-      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-3']);
     });
 
-    it('keeps the Removido line in its own position: removing the last item does not put it above the newest', async () => {
+    it('removing the last item takes only it out and keeps the newest two in place', async () => {
       const root = await renderScreen();
       const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
 
       await pressRemoveAt(root, 2);
       expect(removedIds()).toEqual(['expense-3']);
 
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
-      expect(transactionListText(root)).toContain(
-        'Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00 | Editar | Remover | Cafe ficticio | 22/12/2026 · Alimentação | Removido | − R$ 20,00',
-      );
-      expect(getAllText(root)).toContain('R$ 133,45');
-
-      await settleWindow();
       expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio']);
       expect(transactionListText(root)).not.toContain('Removido');
       expect(getAllText(root)).toContain('R$ 133,45');
       expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-2']);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio']);
+      expect(transactionListText(root)).not.toContain('Removido');
+      expect(getAllText(root)).toContain('R$ 133,45');
     });
 
-    it('keeps the Removido line in its own position even when the reload returns before the window ends', async () => {
+    it('does not resurrect the removed row when a pull-to-refresh comes back before or after the server confirms', async () => {
       const root = await renderScreen();
       const names = ['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio'];
 
       await pressRemoveAt(root, 1);
-      // A linha ja saiu do servidor; o espaco inerte continua no lugar original.
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
-      expect(transactionListText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio');
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
 
+      // O servidor ainda devolve o item: a linha tocada continua fora da lista e do total.
       const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
       await act(async () => {
         refreshControl.props.onRefresh?.();
         await flushMicrotasks();
       });
-      // A reconsulta traz o servidor sem o item, mas o espaco continua no lugar original ate a janela acabar.
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Onibus ficticio', 'Cafe ficticio']);
-      expect(transactionListText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45 | Editar | Remover | Onibus ficticio | 23/12/2026 · Transporte | Removido | − R$ 10,00 | Cafe ficticio');
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
       expect(getAllText(root)).toContain('R$ 143,45');
 
-      await settleWindow();
-      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
-      expect(transactionListText(root)).not.toContain('Removido');
-    });
-
-    it('keeps the inert space, the total and the lock when the person pulls to refresh during the window', async () => {
-      const root = await renderScreen();
-      await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removido');
-
-      const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
+      // O servidor confirma e some com o item; nova reconsulta não traz nada de volta.
       await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
         refreshControl.props.onRefresh?.();
         await flushMicrotasks();
       });
-
-      // A reconsulta traz o servidor sem o item, mas o espaço continua no lugar ate a janela acabar.
-      expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
-      expect(getAllText(root)).toContain('Onibus ficticio');
-      expect(getAllText(root)).toContain('Cafe ficticio');
-      expect(getAllText(root)).toContain('R$ 30,00');
-      expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
-      await act(async () => {
-        removeButtons(root)[0]!.props.onPress?.();
-        await flushMicrotasks();
-      });
-      expect(removedIds()).toEqual(['expense-1']);
-
-      await settleWindow();
-      expect(getAllText(root)).not.toContain('Mercado ficticio');
-      expect(getAllText(root)).not.toContain('Removido');
-      expect(getAllText(root)).toContain('R$ 30,00');
-      expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
+      expect(transactionNamesInOrder(root, names)).toEqual(['Mercado ficticio', 'Cafe ficticio']);
+      expect(getAllText(root)).toContain('R$ 143,45');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-1', 'expense-3']);
     });
 
-    it('does not leave a stuck badge when the screen is left and mounted again during the window', async () => {
+    it('does not leave a stuck badge or a missing row when the screen is left and mounted again', async () => {
       const root = await renderScreen();
       await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removido');
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
 
       await act(async () => {
         root.unmount();
       });
       roots.splice(roots.indexOf(root), 1);
-      // O temporizador da tela antiga nao pode pintar nem lancar aviso depois de desmontada.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(4000);
         await flushMicrotasks();
@@ -1074,12 +1003,12 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(getAllText(again)).toContain('Cafe ficticio');
       expect(getAllText(again)).toContain('R$ 30,00');
       expect(removeButtons(again)).toHaveLength(2);
-      expect(removeButtons(again).every(button => button.props.disabled === false)).toBe(true);
+      expect(removeButtons(again).every(button => button.props.disabled === undefined)).toBe(true);
       expect(testState.alert).not.toHaveBeenCalled();
     });
   });
 
-  describe('changing months while a confirmed removal still holds its space', () => {
+  describe('changing months right after a removal', () => {
     const current = localMonth();
     const previous = shiftMonth(current, -1);
     const olderRow = { id: 'expense-old', description: 'Padaria do mes anterior', amount: 42, transactionDate: `${previous}-10`, category: 'FOOD' };
@@ -1095,11 +1024,12 @@ describe('removal with the offline queue: protection window and coherence (rebas
       };
     });
 
-    it('shows no Removido from the other month and frees the next month right away', async () => {
+    it('shows nothing from the old month in the new month and lets the new month item be removed normally', async () => {
       const root = await renderScreen();
       await pressRemoveAt(root, 0);
-      expect(getAllText(root)).toContain('Removido');
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
       expect(getAllText(root)).toContain('R$ 10,00');
+      expect(getAllText(root)).not.toContain('Removido');
 
       await act(async () => {
         pressedByText(root, '‹').props.onPress?.();
@@ -1112,25 +1042,266 @@ describe('removal with the offline queue: protection window and coherence (rebas
       expect(getAllText(root)).not.toContain('Mercado ficticio');
       const olderButtons = removeButtons(root);
       expect(olderButtons).toHaveLength(1);
-      expect(olderButtons[0]!.props.disabled).toBe(false);
+      expect(olderButtons[0]!.props.disabled).toBeUndefined();
 
-      // O espaco inerte do mes anterior nao segura a remocao no mes novo.
+      // Passada a janela de 3 s do toque aceito, o botão do mês novo funciona normalmente.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1', 'expense-old']);
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(500);
-        await flushMicrotasks();
-      });
-      expect(getAllText(root)).toContain(formatMonth(previous));
-      expect(getAllText(root)).toContain('Padaria do mes anterior | 10/11/2026 · Alimentação | Removido | − R$ 42,00');
+      expect(textOfListWithout(root)).not.toContain(olderRow.description);
       expect(getAllText(root)).toContain('R$ 0,00');
-
-      await settleWindow();
-      expect(getAllText(root)).not.toContain(olderRow.description);
       expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
+      expect(getAllText(root)).not.toContain('Removido');
     });
   });
+
+    it('renders Pendencias only after the list card, so with 0, 1 or N pendencias nothing is inserted above or inside the month list; all info and actions stay', async () => {
+      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O que está acima
+      // do cartão de Pendências (topo, hero, Importar PDF, título e cartão de "Lançamentos do mês")
+      // tem de ser o MESMO conjunto de blocos, na mesma ordem, com 0, 1 e N pendências: o cartão de
+      // Pendências é irmão DEPOIS do cartão da lista, nunca antes nem dentro dele. É isso que mantém
+      // as linhas do mês nas mesmas coordenadas Y (a medida em pixels no aparelho é do roteiro R7).
+      const kids = (root: Root): TestInstance[] => root.container
+        .queryAll(instance => instance.type === 'Screen', { includeSelf: true })[0]!
+        .children.filter((child): child is TestInstance => typeof child !== 'string');
+      const texts = (root: Root): string[] => getAllText(root).split(' | ');
+      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem: topo, hero, Importar PDF, título, linhas. */
+      const aboveAndList = (root: Root): string[] => {
+        const out: string[] = [];
+        for (const part of texts(root)) {
+          if (part.startsWith('Pendências (') || part.includes('Orçamento mensal')) break;
+          out.push(part);
+        }
+        return out;
+      };
+      /** Posição no empilhamento do hero, do cartão da lista e do cartão de Pendências (pelos filhos diretos de Screen). */
+      const stack = (root: Root) => {
+        const list = kids(root);
+        const plain = (node: TestInstance) => getTextContent(node).replace(/\u00a0/g, ' ');
+        const title = list.findIndex(node => plain(node) === 'Lançamentos do mês');
+        return {
+          size: list.length,
+          hero: list.findIndex(node => node.type === 'View' && plain(node).includes('Despesas registradas no mês')),
+          // O cartão da lista é o irmão logo depois do título "Lançamentos do mês".
+          list: title + 1,
+          pending: list.findIndex(node => node.props.testID === 'pendencias'),
+          pendingText: list.findIndex(node => plain(node).startsWith('Pendências (')),
+          // Tipos e textos dos blocos até o título da lista (topo, hero, Importar PDF, título).
+          before: list.slice(0, title + 1).map(node => String(node.type) + '|' + plain(node)),
+        };
+      };
+      /** Filhos diretos do cartão da lista (as linhas do mês, ou a mensagem de lista vazia). */
+      const listCard = (root: Root): TestInstance => {
+        const list = kids(root);
+        const title = list.findIndex(node => getTextContent(node).replace(/\u00a0/g, ' ') === 'Lançamentos do mês');
+        return list[title + 1]!;
+      };
+      const monthRows = (root: Root): string[] => listCard(root).children
+        .filter((child): child is TestInstance => typeof child !== 'string')
+        .map(child => getTextContent(child).replace(/\u00a0/g, ' '));
+
+      const root = await renderScreen();
+      const without = stack(root);
+      expect(without.hero).toBeGreaterThanOrEqual(0);
+      expect(without.list).toBeGreaterThan(without.hero);
+      expect(without.pending).toBe(-1);
+      expect(without.pendingText).toBe(-1);
+      const baseline = aboveAndList(root);
+      // 0 pendências: topo + hero + Importar PDF + título + as duas linhas do mês, nesta ordem.
+      expect(baseline).toEqual([
+        'Finance', 'Control', 'Planejamento', 'Orçamento, metas e futuro financeiro em um só lugar.',
+        'Despesas registradas no mês', 'R$ 133,45', '‹', formatMonth(localMonth()), '›', 'Importar PDF',
+        'Lançamentos do mês',
+        'Mercado ficticio', '24/12/2026 · Alimentação', '− R$ 123,45', 'Editar', 'Remover',
+        'Onibus ficticio', '23/12/2026 · Transporte', '− R$ 10,00', 'Editar', 'Remover',
+      ]);
+      const rowsWithout = monthRows(root);
+      expect(rowsWithout).toEqual([
+        'Mercado ficticio24/12/2026 · Alimentação− R$ 123,45EditarRemover',
+        'Onibus ficticio23/12/2026 · Transporte− R$ 10,00EditarRemover',
+      ]);
+
+      // 1 pendência que não altera o mês (criação local de outro mês): entra depois do cartão da lista.
+      const nextMonthCreate = localCreate({
+        id: 'local:2',
+        payload: { description: 'Viagem ficticia', amount: 300, transactionDate: `${shiftMonth(localMonth(), 1)}-10`, category: 'LEISURE' },
+      });
+      await act(async () => {
+        setOffline({ items: [nextMonthCreate] });
+        await flushMicrotasks();
+      });
+      const one = stack(root);
+      // O único bloco novo no empilhamento é o cartão de Pendências, um irmão depois do cartão da
+      // lista: hero e lista continuam nos mesmos índices e os blocos até a lista são idênticos.
+      expect(one.hero).toBe(without.hero);
+      expect(one.list).toBe(without.list);
+      expect(one.before).toEqual(without.before);
+      expect(one.pending).toBe(without.list + 1);
+      expect(one.pendingText).toBe(without.list + 1);
+      expect(one.size).toBe(without.size + 1);
+      expect(aboveAndList(root)).toEqual(baseline);
+      // A linha do mês é renderizada exatamente igual à de 0 pendências: o cartão de Pendências não
+      // é filho dela nem ocupa lugar dentro do cartão da lista.
+      expect(monthRows(root)).toEqual(rowsWithout);
+      let text = getAllText(root);
+      expect(text).toContain('Pendências (1)');
+      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Onibus ficticio'));
+      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
+
+      // N pendências (3): uma criação de outro mês, uma remoção que falhou e uma em conflito.
+      // Nenhuma tira linha do mês. Os três estados (aguardando, não sincronizou, conflito) e as
+      // três ações (Tentar de novo, Descartar, Resolver conflito) continuam nas Pendências.
+      const remoteFailed = pendingDelete({
+        id: 'delete:2', serverId: 'expense-remoto', summary: { description: 'Remoto ficticio', amount: 55, transactionDate: '2026-11-20' },
+        status: 'failed', attempts: 4, error: 'O servidor recusou a remoção.', errorKind: 'terminal',
+      });
+      const remoteConflict = pendingDelete({
+        id: 'delete:3', serverId: 'expense-conflito', summary: { description: 'Conflito ficticio', amount: 70, transactionDate: '2026-11-19' },
+        status: 'failed', attempts: 1, errorKind: 'conflict', error: 'Este lançamento mudou em outro aparelho.',
+        conflict: { itemId: 'delete:3', local: { description: 'Conflito ficticio', amount: 70, transactionDate: '2026-11-19' }, server: { description: 'Conflito do servidor', amount: 80, transactionDate: '2026-11-18', category: 'OTHER' }, serverUpdatedAt: '2026-12-24T13:00:00Z' },
+      });
+      await act(async () => {
+        setOffline({ items: [nextMonthCreate, remoteFailed, remoteConflict], online: false });
+        await flushMicrotasks();
+      });
+      const many = stack(root);
+      expect(many.hero).toBe(without.hero);
+      expect(many.list).toBe(without.list);
+      expect(many.before).toEqual(without.before);
+      expect(many.pending).toBe(without.list + 1);
+      expect(many.pendingText).toBe(without.list + 1);
+      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar: não cresce o que está
+      // acima da lista. O outro filho a mais é o diálogo de conflito, que abre sozinho quando a
+      // remoção em conflito chega (fica no fim da tela, depois de tudo).
+      expect(many.size).toBe(without.size + 2);
+      expect(kids(root).at(-1)!.type).toBe('Modal');
+      expect(aboveAndList(root)).toEqual(baseline);
+      expect(monthRows(root)).toEqual(rowsWithout);
+      text = getAllText(root);
+      expect(text).toContain('Pendências (3)');
+      expect(text).toContain('Viagem ficticia');
+      expect(text).toContain('aguardando sincronizar');
+      expect(text).toContain('Remover: Remoto ficticio');
+      expect(text).toContain('Remover: Conflito ficticio');
+      expect(text).toContain('não sincronizou');
+      expect(text).toContain('conflito');
+      expect(text).toContain('O servidor recusou a remoção.');
+      expect(pressables(root, 'Tentar de novo: Remover: Remoto ficticio')).toHaveLength(1);
+      expect(pressables(root, 'Descartar: Remover: Remoto ficticio')).toHaveLength(1);
+      expect(pressables(root, 'Resolver conflito: Remover: Conflito ficticio')).toHaveLength(1);
+      expect(text).toContain('R$ 133,45');
+      // De volta a 0 pendências, a tela é exatamente a de antes.
+      await act(async () => {
+        setOffline({ items: [], online: true });
+        await flushMicrotasks();
+      });
+      const cleared = stack(root);
+      expect(cleared.hero).toBe(without.hero);
+      expect(cleared.list).toBe(without.list);
+      expect(cleared.before).toEqual(without.before);
+      expect(cleared.pending).toBe(-1);
+      expect(cleared.pendingText).toBe(-1);
+      expect(aboveAndList(root)).toEqual(baseline);
+    });
+
+    it('keeps the month arrows, Editar and Importar PDF working during the invisible window: only other removals are ignored', async () => {
+      server.monthly = { [localMonth()]: [firstExpense, secondExpense], [shiftMonth(localMonth(), -1)]: [] };
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1']);
+      expect(textOfListWithout(root)).toContain('Onibus ficticio');
+
+      // 1 s depois (dentro da janela): trocar o mês continua funcionando normalmente.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      await act(async () => {
+        pressedByText(root, '‹').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(shiftMonth(localMonth(), -1)));
+      await act(async () => {
+        pressedByText(root, '›').props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain(formatMonth(localMonth()));
+      // A janela é do relógio do aparelho e não é engolida pelas setas: 2,9 s depois do toque
+      // aceito (ainda na janela), o Remover do vizinho segue ignorado.
+      expect(textOfListWithout(root)).toContain('Onibus ficticio');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1900);
+        removeButtons(root)[0]!.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(removedIds()).toEqual(['expense-1']);
+      // Importar PDF e Editar seguem acionáveis durante a janela (não são engolidos pela guarda).
+      await tap(root, 'Importar PDF');
+      expect(testState.push).toHaveBeenCalledWith('/import-pdf');
+      await tap(root, 'Editar Onibus ficticio');
+      expect(testState.push).toHaveBeenCalledWith({ pathname: '/transaction-edit', params: { id: 'expense-2', kind: 'expense' } });
+      expect(removedIds()).toEqual(['expense-1']);
+    });
+
+    it('keeps the guard counted on the device clock even while a slow server has not answered: after the window the next row is accepted', async () => {
+      deleteDeferred = createDeferred<'done' | 'failed'>();
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1']);
+      // Servidor lento: 2,9 s depois, ainda na janela, o vizinho é ignorado.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2900);
+        removeButtons(root)[0]!.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(removedIds()).toEqual(['expense-1']);
+      // 3,1 s: a janela acabou mesmo com o primeiro DELETE ainda em voo; outro item é aceito.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        removeButtons(root)[0]!.props.onPress?.();
+        await flushMicrotasks();
+      });
+      expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+      expect(textOfListWithout(root)).toContain('Nenhum lançamento neste mês.');
+      // Os dois seguem na fila; quando o servidor responde, os dois saem das Pendências.
+      await act(async () => {
+        deleteDeferred!.resolve('done');
+        await flushMicrotasks();
+      });
+      expect(getAllText(root)).toContain('R$ 0,00');
+      expect(testState.alert).not.toHaveBeenCalled();
+    });
+
+    it('puts the item back and names it in a single notice when the queue call itself throws before registering anything', async () => {
+      testState.offline.removeEntry.mockRejectedValueOnce(new Error('fila indisponível'));
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      expect(textOfListWithout(root)).toContain('Onibus ficticio');
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); await flushMicrotasks(); });
+      // O item volta, o total é restaurado e sai UM aviso em português nomeando o lançamento.
+      expect(transactionNamesInOrder(root, ['Mercado ficticio', 'Onibus ficticio'])).toEqual(['Mercado ficticio', 'Onibus ficticio']);
+      expect(getAllText(root)).toContain('R$ 133,45');
+      expect(testState.alert).toHaveBeenCalledOnce();
+      expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', 'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.');
+      // Nada de selo nem botão travado depois do retorno.
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(pressables(root, 'Remover Mercado ficticio')[0]!.props.disabled).toBeUndefined();
+    });
+
+    it('shows a failed optimistic removal with one notice even when the queue returns failed and the state arrives before the promise resolves', async () => {
+      deleteDeferred = createDeferred<'done' | 'failed'>();
+      const root = await renderScreen();
+      await pressRemoveAt(root, 0);
+      await act(async () => {
+        deleteDeferred!.resolve('failed');
+        await flushMicrotasks();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000); await flushMicrotasks(); });
+      expect(testState.alert).toHaveBeenCalledOnce();
+      expect(transactionNamesInOrder(root, ['Mercado ficticio', 'Onibus ficticio'])).toEqual(['Mercado ficticio', 'Onibus ficticio']);
+      expect(getAllText(root)).toContain('R$ 133,45');
+    });
+
 });
 
 describe('finances list with the offline queue', () => {
@@ -1169,7 +1340,7 @@ describe('finances list with the offline queue', () => {
     expect(text).not.toContain('aguardando sincronizar');
   });
 
-  it('queues the removal with the known updatedAt, keeps the row and the total until the queue confirms, then shows the inert Removido in place', async () => {
+  it('takes the row out at the tap with the known updatedAt, shows the removal only in Pendencias below the list, and keeps the neighbors normal', async () => {
     testState.offline.removeEntry.mockImplementation(async (resource: string, serverId: string, summary: unknown, expectedUpdatedAt?: string) => {
       setOffline({ items: [pendingDelete({ id: 'delete:1', resource: resource as 'expense', serverId, summary: summary as never, expectedUpdatedAt })] });
       return 'queued';
@@ -1186,70 +1357,59 @@ describe('finances list with the offline queue', () => {
       { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24' },
       '2026-12-24T10:00:00Z',
     );
+    // Saída imediata da lista e do total; o item vive só nas Pendências (abaixo da lista).
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
     let text = getAllText(root);
-    // Remoção na fila: a linha continua no lugar com o selo e o total do mês não muda.
     expect(text).toContain('Pendências (1)');
     expect(text).toContain('Remover: Mercado ficticio');
     expect(text).toContain('aguardando sincronizar');
-    expect(listText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | aguardando sincronizar | − R$ 123,45');
-    expect(listText(root)).toContain('Onibus ficticio');
-    expect(text).toContain(money(133.45));
+    expect(text).toContain(money(10));
+    expect(text).not.toContain(money(133.45));
     expect(text).not.toContain('Removido');
-    expect(inFlightRemoveBadge(root)).toBeUndefined();
-    // Trava global: enquanto a fila segura a remoção, o Remover dos outros fica desligado e
-    // mesmo um toque forçado não enfileira outra remoção.
+    expect(text).not.toContain('Removendo…');
+    // Pendências fica depois da lista de lançamentos (não empurra as linhas do mês).
+    expect(text.indexOf('Lançamentos do mês')).toBeLessThan(text.indexOf('Pendências (1)'));
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
+    // Nenhum botão travado: o vizinho continua visual e semanticamente normal e é removível.
     const neighbor = pressables(root, 'Remover Onibus ficticio')[0]!;
-    expect(neighbor.props.disabled).toBe(true);
-    await act(async () => {
-      neighbor.props.onPress?.();
-      await flushMicrotasks();
-    });
-    expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
+    expect(neighbor.props.disabled).toBeUndefined();
+    expect(neighbor.props.accessibilityState).toBeUndefined();
+    expect(neighbor.props.hitSlop).toBe(8);
     expect(testState.alert).not.toHaveBeenCalled();
 
-    // Recarregar do servidor não ressuscita nem duplica, e o total continua o mesmo.
+    // Recarregar do servidor (que ainda devolve o item enquanto a fila reenvia) não ressuscita nem duplica.
     const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
     await act(async () => {
       refreshControl.props.onRefresh?.();
       await flushMicrotasks();
     });
     text = getAllText(root);
-    expect(text).toContain(money(133.45));
-    expect(listText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | aguardando sincronizar | − R$ 123,45');
-    expect(listText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
+    expect(text).toContain(money(10));
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
     expect(text.split('Remover: Mercado ficticio').length - 1).toBe(1);
 
-    // O servidor confirma e a remoção some da fila: a linha vira o espaço inerte "Removido" no
-    // lugar original, sem botão, e só então o valor sai do total.
+    // O servidor confirma e a remoção some da fila: as Pendências somem e nada volta para a lista.
     await act(async () => {
       setOffline({ items: [] });
       await flushMicrotasks();
     });
     text = getAllText(root);
     expect(text).not.toContain('Pendências');
-    expect(text).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removido | − R$ 123,45');
-    expect(text).toContain('Onibus ficticio');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
     expect(text).toContain(money(10));
     expect(text).not.toContain(money(133.45));
-    expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
-    expect(pressables(root, 'Remover Onibus ficticio')[0]!.props.disabled).toBe(true);
-    await act(async () => {
-      pressables(root, 'Remover Onibus ficticio')[0]!.props.onPress?.();
-      await flushMicrotasks();
-    });
-    expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
 
-    // Passada a janela de 3 s, a linha sai e o vizinho volta a ser removível.
-    await settleWindow();
-    text = getAllText(root);
-    expect(text).not.toContain('Mercado ficticio');
-    expect(text).not.toContain('Removido');
-    expect(text).toContain('Onibus ficticio');
-    expect(text).toContain(money(10));
-    expect(pressables(root, 'Remover Onibus ficticio')[0]!.props.disabled).toBe(false);
+    // Passada a janela de 3 s do toque aceito, o vizinho remove normalmente.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    await tap(root, 'Remover Onibus ficticio');
+    await act(async () => { await flushMicrotasks(); });
+    expect(testState.offline.removeEntry).toHaveBeenLastCalledWith('expense', 'expense-2', { description: 'Onibus ficticio', amount: 10, transactionDate: '2026-12-23' }, '2026-12-23T09:00:00Z');
   });
 
-  it('shows the sending badge while the removal is in flight and keeps the row and the total', async () => {
+  it('shows a removal in flight only in Pendencias (enviando) and never as an active row of the list or of the total', async () => {
     setOffline({ items: [pendingDelete({ status: 'sending' })] });
     const root = await renderScreen();
     const text = getAllText(root);
@@ -1257,13 +1417,14 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain('enviando');
     expect(text).not.toContain('Tentar de novo');
     expect(text).not.toContain('Descartar');
-    expect(text).toContain('Onibus ficticio');
-    expect(text).toContain('Mercado ficticio | 24/12/2026 · Alimentação | enviando | − R$ 123,45');
-    expect(text).toContain(money(133.45));
-    expect(pressables(root, 'Remover Onibus ficticio')[0]!.props.disabled).toBe(true);
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(text).toContain(money(10));
+    expect(text).not.toContain(money(133.45));
+    expect(pressables(root, 'Remover Onibus ficticio')[0]!.props.disabled).toBeUndefined();
   });
 
-  it('calls the queue only once when Remover is tapped twice quickly', async () => {
+  it('calls the queue only once when Remover is tapped twice quickly, and the row is already out of the list and of the total', async () => {
     let release!: () => void;
     testState.offline.removeEntry.mockImplementation((...args: unknown[]) => new Promise(resolve => {
       const serverId = args[1] as string;
@@ -1281,10 +1442,11 @@ describe('finances list with the offline queue', () => {
       await flushMicrotasks();
     });
     expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
-    // Durante o envio: a linha fica no lugar, esmaecida, com o selo "Removendo…" e o total intacto.
-    expect(listText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removendo… | − R$ 123,45');
-    expect(getAllText(root)).toContain(money(133.45));
-    expect(inFlightRemoveBadge(root)).toBe('Removendo…');
+    // Durante o envio: a linha já saiu, o total caiu e nada de selo.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain(money(10));
+    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).not.toContain('Removido');
 
     await act(async () => {
       release();
@@ -1293,8 +1455,9 @@ describe('finances list with the offline queue', () => {
     expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
     const text = getAllText(root);
     expect(text).toContain('Pendências (1)');
-    expect(listText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | aguardando sincronizar | − R$ 123,45');
-    expect(text).toContain(money(133.45));
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(text).toContain(money(10));
+    expect(text).not.toContain(money(133.45));
   });
 
   it('brings the entry back with a failed badge, alerts once and offers Tentar de novo and Descartar', async () => {
@@ -1305,9 +1468,12 @@ describe('finances list with the offline queue', () => {
     const root = await renderScreen();
     await tap(root, 'Remover Mercado ficticio');
     await act(async () => { await flushMicrotasks(); });
-    // Ainda na fila: linha e total intactos.
-    expect(listText(root)).toContain('aguardando sincronizar');
-    expect(getAllText(root)).toContain(money(133.45));
+    // Ainda na fila: a linha já saiu da lista e do total; o item vive só em Pendências.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Pendências (1)');
+    expect(getAllText(root)).toContain('aguardando sincronizar');
+    expect(getAllText(root)).toContain(money(10));
+    expect(getAllText(root)).not.toContain(money(133.45));
 
     await act(async () => {
       setOffline({ items: [pendingDelete({ id: 'delete:9', status: 'failed', attempts: 4, error: 'Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.' })] });
@@ -1321,7 +1487,7 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain(money(133.45));
     expect(text).not.toContain('Removido');
     expect(testState.alert).toHaveBeenCalledOnce();
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', 'Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
+    expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', 'Mercado ficticio: Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
     // Na lista, a linha com falha não oferece Editar nem Remover de novo; as ações ficam nas Pendências.
     expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
@@ -1365,7 +1531,9 @@ describe('finances list with the offline queue', () => {
     expect(text).not.toContain('Removido');
     expect(text).not.toContain('não sincronizou');
     expect(text).toContain(money(133.45));
-    expect(pressables(root, 'Remover Mercado ficticio')[0]!.props.disabled).toBe(false);
+    const back = pressables(root, 'Remover Mercado ficticio')[0]!;
+    expect(back.props.disabled).toBeUndefined();
+    expect(back.props.accessibilityState).toBeUndefined();
   });
 
   it('does not alert again for a failure that was already in the queue when the screen opened', async () => {
@@ -1381,19 +1549,19 @@ describe('finances list with the offline queue', () => {
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
-  it('locks every Remover, including local creates, while a removal waits in the queue', async () => {
+  it('keeps every Remover looking normal while a removal waits in the queue, and the queued delete lives only in Pendencias', async () => {
     setOffline({ items: [pendingDelete({ status: 'pending' }), localCreate()], online: false });
     const root = await renderScreen();
     const buttons = [...pressables(root, 'Remover Onibus ficticio'), ...pressables(root, 'Remover Padaria ficticia')];
     expect(buttons).toHaveLength(2);
-    expect(buttons.every(button => button.props.disabled === true)).toBe(true);
-    // A linha que já está sendo removida não oferece outro Remover.
+    expect(buttons.every(button => button.props.disabled === undefined && button.props.accessibilityState === undefined)).toBe(true);
+    // A linha que já está sendo removida não aparece na lista (vive só em Pendências).
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
-    await act(async () => {
-      for (const button of buttons) button.props.onPress?.();
-      await flushMicrotasks();
-    });
-    expect(testState.offline.removeEntry).not.toHaveBeenCalled();
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Pendências (2)');
+    expect(getAllText(root)).toContain('Remover: Mercado ficticio');
+    // O total já não conta a remoção pendente, mas conta a criação local ainda pendente.
+    expect(getAllText(root)).toContain(money(35));
   });
 
   it('shows a pending local create in the list, with its badge, included in the month total', async () => {
@@ -1414,7 +1582,7 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain('Despesa · R$ 25,00 · ' + `${localMonth()}-24`);
   });
 
-  it('removing a local create cancels it through the queue without any server call and keeps the inert Removido in place for the window', async () => {
+  it('removing a local create takes it out at the tap, cancels it through the queue without any server call and drops the total', async () => {
     const item = localCreate();
     testState.offline.removeEntry.mockImplementation(async (_resource: string, serverId: string) => {
       setOffline({ items: testState.offline.snapshot.items.filter(entry => entry.id !== serverId) });
@@ -1426,26 +1594,22 @@ describe('finances list with the offline queue', () => {
     await act(async () => { await flushMicrotasks(); });
 
     expect(testState.offline.removeEntry).toHaveBeenCalledWith('expense', 'local:1', { description: 'Padaria ficticia', amount: 25, transactionDate: `${localMonth()}-24` }, undefined);
-    let text = getAllText(root);
-    // Cancelada na fila: o valor sai do total e a linha vira o espaço inerte "Removido" no lugar.
-    expect(listText(root)).toContain('Padaria ficticia');
-    expect(listText(root)).toContain('Removido');
-    expect(listText(root)).toContain('− R$ 25,00');
-    expect(text).toContain(money(133.45));
-    expect(text).not.toContain(money(158.45));
+    // Cancelada na fila: some da lista e do total no mesmo quadro, sem selo nem linha fantasma.
+    expect(textOfListWithout(root)).not.toContain('Padaria ficticia');
+    expect(textOfListWithout(root)).not.toContain('Removido');
+    expect(textOfListWithout(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).toContain(money(133.45));
+    expect(getAllText(root)).not.toContain(money(158.45));
     expect(pressables(root, 'Remover Padaria ficticia')).toHaveLength(0);
-    // Trava global durante a janela, inclusive para o vizinho.
-    expect(pressables(root, 'Remover Mercado ficticio')[0]!.props.disabled).toBe(true);
+    expect(getAllText(root)).not.toContain('Pendências');
+    expect(pressables(root, 'Remover Mercado ficticio')[0]!.props.disabled).toBeUndefined();
     const deletes = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'DELETE');
     expect(deletes).toHaveLength(0);
 
-    await settleWindow();
-    text = getAllText(root);
-    expect(text).not.toContain('Padaria ficticia');
-    expect(text).not.toContain('Removido');
-    expect(text).toContain(money(133.45));
-    expect(text).not.toContain('Pendências');
-    expect(pressables(root, 'Remover Mercado ficticio')[0]!.props.disabled).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getAllText(root)).toContain(money(133.45));
+    expect(getAllText(root)).not.toContain('Pendências');
+    expect(textOfListWithout(root)).not.toContain('Padaria ficticia');
   });
 
   it('shows a local create of another month only in Pendencias, not in the current list or total', async () => {
@@ -1459,7 +1623,7 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain('Viagem ficticia');
     expect(text).toContain(money(133.45));
     expect(text).not.toContain(money(433.45));
-    const listSection = text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+    const listSection = listText(root);
     expect(listSection).not.toContain('Viagem ficticia');
     expect(listSection).not.toContain('Padaria ficticia');
   });
@@ -1523,7 +1687,7 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [conflictedEdit] });
       const root = await renderScreen();
       const text = getAllText(root);
-      const listSection = text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+      const listSection = listText(root);
 
       expect(text).toContain('Pendências (1)');
       expect(text).toContain('conflito');
@@ -1660,7 +1824,7 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [pendingEdit] });
       const root = await renderScreen();
       const text = getAllText(root);
-      const listSection = text.split('Lançamentos do mês')[1]!.split('Orçamento mensal')[0]!;
+      const listSection = listText(root);
 
       expect(text).toContain('Pendências (1)');
       expect(text).toContain('Alteração: Mercado corrigido');
@@ -1894,7 +2058,7 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(testState.alert).toHaveBeenCalledOnce();
     const [title, message] = testState.alert.mock.calls[0] as [string, string];
     expect(title).toBe('Não foi possível remover o lançamento');
-    expect(message).toBe('Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
+    expect(message).toBe('QA B16 Um: Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
     expect(message).not.toContain('continua na sua lista');
     // Selo e Pendências usam o mesmo texto honesto.
     expect(text).toContain('não sincronizou');
