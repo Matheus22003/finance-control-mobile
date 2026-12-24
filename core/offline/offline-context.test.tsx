@@ -83,6 +83,8 @@ function makeApi() {
     createIncome: vi.fn(async (_token: string, payload, key) => { calls.push(`POST income ${payload.description} ${key}`); return { id: 'srv-2' }; }),
     deleteExpense: vi.fn(async (_token: string, id, expected) => { calls.push(`DELETE expense ${id} ${expected ?? ''}`); return undefined; }),
     deleteIncome: vi.fn(async (_token: string, id) => { calls.push(`DELETE income ${id}`); return undefined; }),
+    updateExpense: vi.fn(async (_token: string, id, payload, expected) => { calls.push(`PUT expense ${id} ${payload.description} ${expected ?? ''}`); return { id }; }),
+    updateIncome: vi.fn(async (_token: string, id, payload, expected) => { calls.push(`PUT income ${id} ${payload.description} ${expected ?? ''}`); return { id }; }),
   };
   return { api, calls };
 }
@@ -340,6 +342,33 @@ describe('OfflineProvider', () => {
     });
     expect(bundle.calls).toEqual(['POST income Receita da conta B chave-b1', 'POST expense Cafe ficticio chave-a1']);
     expect(latest!.items).toEqual([]);
+  });
+
+  it('edits through the queue: sends with the known version online, queues offline and exposes conflicts', async () => {
+    const storage = createMemoryStorage();
+    const bundle = makeApi();
+    let online = true;
+    const { root } = await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+
+    const payload = { description: 'Cafe editado', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' };
+    let result: Awaited<ReturnType<OfflineContextValue['submitUpdate']>> | undefined;
+    await act(async () => {
+      result = await latest!.submitUpdate('expense', 'srv-9', payload, '2026-12-24T10:00:00Z');
+      await flush();
+    });
+    expect(result).toEqual({ status: 'sent' });
+    expect(bundle.calls).toEqual(['PUT expense srv-9 Cafe editado 2026-12-24T10:00:00Z']);
+
+    online = false;
+    await act(async () => { await latest!.syncNow(); await flush(); });
+    await act(async () => {
+      result = await latest!.submitUpdate('income', 'srv-inc', { description: 'Freela editado', amount: 350, transactionDate: '2026-12-24' }, '2026-12-24T11:00:00Z');
+      await flush();
+    });
+    expect(result).toEqual({ status: 'queued' });
+    expect(textOf(root)).toContain('items:update:pending|online:false|pending:true');
+    expect(bundle.calls).toHaveLength(1);
   });
 
   it('exposes a safe default when used without the provider', async () => {

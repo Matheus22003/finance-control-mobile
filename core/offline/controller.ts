@@ -3,6 +3,9 @@ import { ApiError } from '@/core/api/request';
 import * as Q from './queue';
 import {
   emptyQueue,
+  type ConflictChoice,
+  type EditableSnapshot,
+  type OfflineConflict,
   type OfflineCreateItem,
   type OfflineCreatePayload,
   type OfflineItem,
@@ -21,6 +24,8 @@ export type OfflineApi = {
   createIncome: (token: string, payload: OfflineCreatePayload, idempotencyKey: string) => Promise<unknown>;
   deleteExpense: (token: string, id: string, expectedUpdatedAt?: string) => Promise<unknown>;
   deleteIncome: (token: string, id: string, expectedUpdatedAt?: string) => Promise<unknown>;
+  updateExpense: (token: string, id: string, payload: OfflineCreatePayload, expectedUpdatedAt?: string) => Promise<unknown>;
+  updateIncome: (token: string, id: string, payload: OfflineCreatePayload, expectedUpdatedAt?: string) => Promise<unknown>;
 };
 
 export type OfflineControllerDeps = {
@@ -44,6 +49,13 @@ export type RemoveResult = 'done' | 'failed' | 'queued' | 'cancelled';
 
 export type SubmitResult = 'sent' | 'queued';
 
+export type UpdateResult =
+  | { status: 'sent' }
+  | { status: 'queued' }
+  | { status: 'conflict'; itemId: string; conflict: OfflineConflict };
+
+export type ConflictResult = 'sent' | 'queued' | 'failed' | 'discarded';
+
 export class OfflineSubmitError extends Error {
   constructor(message: string) {
     super(message);
@@ -53,11 +65,34 @@ export class OfflineSubmitError extends Error {
 
 export const LOCAL_PREFIX = 'local:';
 export const DELETE_PREFIX = 'delete:';
+export const UPDATE_PREFIX = 'update:';
 export const DEFAULT_BACKOFF_MS = [2000, 8000, 30000];
 export const DEFAULT_MAX_RETRIES = 3;
 
-type Failure = { kind: 'auth' | 'retryable' | 'terminal'; message: string };
+export const CONFLICT_MESSAGE = 'Este lançamento mudou em outro aparelho. Escolha qual versão manter.';
+
+/** Lê o estado atual que o servidor manda no corpo do 409 STALE_VERSION. */
+function readServerSnapshot(problem: Record<string, unknown> | null): { snapshot: EditableSnapshot; updatedAt?: string } | null {
+  const current = problem?.current;
+  if (!current || typeof current !== 'object' || Array.isArray(current)) return null;
+  const raw = current as Record<string, unknown>;
+  if (typeof raw.description !== 'string' || typeof raw.transactionDate !== 'string') return null;
+  const amount = typeof raw.amount === 'number' ? raw.amount : Number(raw.amount);
+  if (!Number.isFinite(amount)) return null;
+  const snapshot: EditableSnapshot = { description: raw.description, amount, transactionDate: raw.transactionDate };
+  if (typeof raw.category === 'string') snapshot.category = raw.category;
+  const updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined;
+  return { snapshot, updatedAt };
+}
+
+type Failure = { kind: 'auth' | 'retryable' | 'terminal' | 'conflict'; message: string };
 type AttemptOutcome = 'done' | 'failed' | 'gone' | 'auth' | 'retryable';
+
+function toSnapshot(payload: OfflineCreatePayload): EditableSnapshot {
+  const snapshot: EditableSnapshot = { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate };
+  if (payload.category !== undefined) snapshot.category = payload.category;
+  return snapshot;
+}
 
 class AbandonedError extends Error {
   constructor() {
@@ -77,27 +112,34 @@ function describeFailure(error: unknown, op: OfflineItem['op']): Failure {
   if (error.status === 409 && error.code === 'IDEMPOTENCY_KEY_REUSED') {
     return { kind: 'terminal', message: 'Houve um conflito com outro envio. Descarte este item e crie-o de novo.' };
   }
+  if (error.status === 409 && error.code === 'IDEMPOTENCY_IN_PROGRESS') {
+    // O mesmo envio ainda está sendo processado do outro lado; esperar e repetir resolve.
+    return { kind: 'retryable', message: 'O servidor ainda está processando este envio.' };
+  }
   if (error.status === 409 && error.code === 'STALE_VERSION') {
-    return {
-      kind: 'terminal',
-      message: op === 'delete'
-        ? 'Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.'
-        : 'Este lançamento mudou em outro aparelho. Atualize a lista para ver a versão mais recente.',
-    };
+    if (op === 'update' || op === 'delete') return { kind: 'conflict', message: op === 'update' ? CONFLICT_MESSAGE : 'Este lançamento mudou em outro aparelho.' };
+    return { kind: 'terminal', message: 'Este lançamento mudou em outro aparelho e não foi salvo.' };
+  }
+  if (error.status === 404 && op === 'update') {
+    return { kind: 'terminal', message: 'Este lançamento não existe mais no servidor. Toque em Descartar para tirá-lo das Pendências.' };
   }
   if (error.status === 400 || error.status === 422) {
     return {
       kind: 'terminal',
       message: op === 'delete'
         ? 'Não foi possível remover este lançamento: o servidor não aceitou o pedido. Atualize a lista e tente de novo.'
-        : 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.',
+        : op === 'update'
+          ? 'O servidor não aceitou a alteração. Confira os dados e toque em Descartar.'
+          : 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.',
     };
   }
   return {
     kind: 'terminal',
     message: op === 'delete'
       ? 'O servidor recusou a remoção. O lançamento continua na sua lista; toque em Tentar de novo ou Descartar.'
-      : 'O servidor recusou este lançamento. Toque em Tentar de novo ou Descartar.',
+      : op === 'update'
+        ? 'O servidor recusou a alteração. Toque em Tentar de novo ou Descartar.'
+        : 'O servidor recusou este lançamento. Toque em Tentar de novo ou Descartar.',
   };
 }
 
@@ -219,6 +261,142 @@ export class OfflineController {
   }
 
   /**
+   * Edita um lançamento. Item ainda local tem o conteúdo trocado na própria criação (nada é enviado
+   * separado); item do servidor vira uma edição na fila com o updatedAt conhecido como referência.
+   */
+  async submitUpdate(input: { resource: OfflineResource; serverId: string; expectedUpdatedAt?: string; payload: OfflineCreatePayload }): Promise<UpdateResult> {
+    const userId = this.requireUser();
+    const current = this.queue(userId);
+    const local = Q.findItem(current, input.serverId);
+    if (local && local.op === 'create') {
+      if (local.status === 'sending') {
+        throw new OfflineSubmitError('Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
+      }
+      const wasFailed = local.status === 'failed';
+      this.update(userId, queue => Q.editLocalCreate(queue, input.serverId, input.payload));
+      await this.persist(userId);
+      if (!wasFailed) return { status: 'queued' };
+      // O item tinha falhado: com o conteúdo novo, tenta enviar de novo agora.
+      await this.syncNow();
+      return Q.findItem(this.queue(userId), input.serverId) ? { status: 'queued' } : { status: 'sent' };
+    }
+    if (local && local.op === 'update') {
+      if (local.status === 'sending') {
+        throw new OfflineSubmitError('Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
+      }
+      if (local.errorKind === 'conflict' && local.conflict) {
+        // Ainda em conflito: a tela precisa mostrar a comparação antes de salvar outra alteração.
+        return { status: 'conflict', itemId: local.id, conflict: local.conflict };
+      }
+    }
+    if (local && local.op === 'delete') return { status: 'queued' };
+    const existing = Q.findUpdate(current, input.serverId);
+    if (existing && existing.status === 'sending') {
+      throw new OfflineSubmitError('Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
+    }
+    if (existing && existing.errorKind === 'conflict' && existing.conflict) {
+      return { status: 'conflict', itemId: existing.id, conflict: existing.conflict };
+    }
+    const id = existing ? existing.id : `${UPDATE_PREFIX}${this.newId()}`;
+    this.update(userId, queue => Q.addUpdate(queue, {
+      id,
+      resource: input.resource,
+      serverId: input.serverId,
+      expectedUpdatedAt: input.expectedUpdatedAt,
+      payload: input.payload,
+      createdAt: new Date(this.now()).toISOString(),
+    }));
+    await this.persist(userId);
+    const before = this.completedRounds;
+    await this.syncNow();
+    let item = Q.findItem(this.queue(userId), id);
+    if (item && item.status === 'pending' && !item.error && !item.nextAttemptAt && this.completedRounds === before) {
+      await this.syncNow();
+      item = Q.findItem(this.queue(userId), id);
+    }
+    if (!item) return { status: 'sent' };
+    if (item.status === 'failed') {
+      if (item.op === 'update' && item.errorKind === 'conflict' && item.conflict) {
+        return { status: 'conflict', itemId: item.id, conflict: item.conflict };
+      }
+      this.update(userId, queue => Q.removeItem(queue, id));
+      await this.persist(userId);
+      throw new OfflineSubmitError(item.error ?? 'Não foi possível salvar a alteração.');
+    }
+    return { status: 'queued' };
+  }
+
+  /**
+   * Resolve um conflito: usa a versão do celular por cima da atual do servidor ("mesmo assim",
+   * no caso de remoção), fica com a do servidor e descarta a do celular, ou mantém as duas
+   * (a versão do celular vira um lançamento novo).
+   */
+  async resolveConflict(id: string, choice: ConflictChoice): Promise<ConflictResult> {
+    const userId = this.requireUser();
+    const item = Q.findItem(this.queue(userId), id);
+    if (!item || item.op === 'create' || item.errorKind !== 'conflict' || !('conflict' in item) || !item.conflict) return 'discarded';
+    const conflict = item.conflict;
+    if (choice.type === 'use-server') {
+      this.update(userId, queue => Q.removeItem(queue, id));
+      await this.persist(userId);
+      return 'discarded';
+    }
+    if (choice.type === 'keep-both') {
+      if (item.op !== 'update') return 'discarded';
+      const createId = `${LOCAL_PREFIX}${this.newId()}`;
+      const custom = choice.description?.trim();
+      const payload = { ...item.payload, description: custom || item.payload.description };
+      this.update(userId, queue => {
+        const withoutUpdate = Q.removeItem(queue, id);
+        return Q.addCreate(withoutUpdate, {
+          id: createId,
+          resource: item.resource,
+          payload,
+          idempotencyKey: this.newId(),
+          createdAt: new Date(this.now()).toISOString(),
+        });
+      });
+      await this.persist(userId);
+      const before = this.completedRounds;
+      await this.syncNow();
+      let created = Q.findItem(this.queue(userId), createId);
+      if (created && created.status === 'pending' && !created.error && !created.nextAttemptAt && this.completedRounds === before) {
+        await this.syncNow();
+        created = Q.findItem(this.queue(userId), createId);
+      }
+      if (!created) return 'sent';
+      if (created.status === 'failed') {
+        this.update(userId, queue => Q.removeItem(queue, createId));
+        await this.persist(userId);
+        throw new OfflineSubmitError(created.error ?? 'Não foi possível salvar a alteração como novo lançamento.');
+      }
+      return 'queued';
+    }
+    // use-local: reenvia a operação do celular usando como referência a versão atual do servidor.
+    // Sem updatedAt no corpo (servidor antigo), o cabeçalho fica de fora e a operação é incondicional.
+    this.update(userId, queue => Q.patchItem(queue, id, {
+      status: 'pending',
+      attempts: 0,
+      expectedUpdatedAt: conflict.serverUpdatedAt,
+      error: undefined,
+      errorKind: undefined,
+      nextAttemptAt: undefined,
+      conflict: undefined,
+    }));
+    await this.persist(userId);
+    const before = this.completedRounds;
+    await this.syncNow();
+    let after = Q.findItem(this.queue(userId), id);
+    if (after && after.status === 'pending' && !after.error && !after.nextAttemptAt && this.completedRounds === before) {
+      await this.syncNow();
+      after = Q.findItem(this.queue(userId), id);
+    }
+    if (!after) return 'sent';
+    if (after.status === 'failed') return 'failed';
+    return 'queued';
+  }
+
+  /**
    * Remove um lançamento. Item ainda não sincronizado é cancelado localmente; item do servidor
    * entra na fila de remoção e é tentado na hora. Toque duplo no mesmo item não cria outra operação.
    */
@@ -235,18 +413,24 @@ export class OfflineController {
     }
     const existing = Q.findDelete(current, input.serverId);
     if (existing && (existing.status === 'pending' || existing.status === 'sending')) return 'queued';
+    const pendingUpdate = Q.findUpdate(current, input.serverId);
+    // Uma edição que ainda não foi enviada não muda a versão do servidor: a remoção parte dela.
+    const expectedUpdatedAt = input.expectedUpdatedAt ?? pendingUpdate?.expectedUpdatedAt;
     const id = existing ? existing.id : `${DELETE_PREFIX}${this.newId()}`;
     if (existing) {
       this.update(userId, queue => Q.resetFailed(queue, id));
     } else {
-      this.update(userId, queue => Q.addDelete(queue, {
-        id,
-        resource: input.resource,
-        serverId: input.serverId,
-        expectedUpdatedAt: input.expectedUpdatedAt,
-        summary: input.summary,
-        createdAt: new Date(this.now()).toISOString(),
-      }));
+      this.update(userId, queue => {
+        const cleaned = pendingUpdate && pendingUpdate.status !== 'sending' ? Q.withoutUpdate(queue, input.serverId) : queue;
+        return Q.addDelete(cleaned, {
+          id,
+          resource: input.resource,
+          serverId: input.serverId,
+          expectedUpdatedAt,
+          summary: input.summary,
+          createdAt: new Date(this.now()).toISOString(),
+        });
+      });
     }
     await this.persist(userId);
     const before = this.completedRounds;
@@ -266,6 +450,8 @@ export class OfflineController {
     const item = Q.findItem(this.queue(userId), id);
     if (!item) return;
     if (item.status !== 'failed' && item.status !== 'pending') return;
+    // Conflito não se resolve repetindo: a tela manda a escolha por resolveConflict.
+    if (item.errorKind === 'conflict') return;
     this.update(userId, queue => Q.patchItem(queue, id, { status: 'pending', attempts: 0, error: undefined, errorKind: undefined, nextAttemptAt: undefined }));
     await this.persist(userId);
     await this.syncNow();
@@ -400,6 +586,37 @@ export class OfflineController {
             }));
             outcome = 'retryable';
           }
+        } else if (failure.kind === 'conflict' && (item.op === 'update' || item.op === 'delete')) {
+          const server = error instanceof ApiError ? readServerSnapshot(error.problem) : null;
+          if (server) {
+            const local: EditableSnapshot = item.op === 'update'
+              ? toSnapshot(item.payload)
+              : { description: item.summary.description, amount: item.summary.amount, transactionDate: item.summary.transactionDate };
+            const conflict: OfflineConflict = {
+              itemId: id,
+              local,
+              server: server.snapshot,
+              ...(server.updatedAt ? { serverUpdatedAt: server.updatedAt } : {}),
+            };
+            this.update(userId, queue2 => Q.patchItem(queue2, id, {
+              status: 'failed',
+              attempts: priorFailures + 1,
+              error: failure.message,
+              errorKind: 'conflict',
+              conflict,
+            }));
+          } else {
+            // Sem o estado atual no corpo não há como mostrar a comparação; falha como definitiva.
+            this.update(userId, queue2 => Q.patchItem(queue2, id, {
+              status: 'failed',
+              attempts: priorFailures + 1,
+              error: item.op === 'delete'
+                ? 'Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.'
+                : 'Este lançamento mudou em outro aparelho e a alteração não foi salva. Atualize a lista para ver a versão mais recente e toque em Descartar.',
+              errorKind: 'terminal',
+            }));
+          }
+          outcome = 'failed';
         } else {
           this.update(userId, queue2 => Q.patchItem(queue2, id, { status: 'failed', attempts: priorFailures + 1, error: failure.message, errorKind: 'terminal' }));
           outcome = 'failed';
@@ -419,6 +636,11 @@ export class OfflineController {
       return item.resource === 'expense'
         ? api.createExpense(token, item.payload, item.idempotencyKey)
         : api.createIncome(token, item.payload, item.idempotencyKey);
+    }
+    if (item.op === 'update') {
+      return item.resource === 'expense'
+        ? api.updateExpense(token, item.serverId, item.payload, item.expectedUpdatedAt)
+        : api.updateIncome(token, item.serverId, item.payload, item.expectedUpdatedAt);
     }
     return item.resource === 'expense'
       ? api.deleteExpense(token, item.serverId, item.expectedUpdatedAt)

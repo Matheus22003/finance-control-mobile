@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildFinanceRows, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses } from './view';
-import type { OfflineCreateItem, OfflineDeleteItem, OfflineItem } from './types';
+import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses } from './view';
+import type { OfflineCreateItem, OfflineDeleteItem, OfflineItem, OfflineUpdateItem } from './types';
 
-const serverExpense = { id: 'exp-1', description: 'Mercado ficticio', amount: 100, transactionDate: '2026-12-10', category: 'FOOD' };
+const serverExpense = { id: 'exp-1', description: 'Mercado ficticio', amount: 100, transactionDate: '2026-12-10', category: 'FOOD', updatedAt: '2026-12-10T08:00:00Z' };
 const serverIncome = { id: 'inc-1', description: 'Salario ficticio', amount: 1000, transactionDate: '2026-12-05' };
 const serverExpenseNextMonth = { id: 'exp-2', description: 'Janeiro ficticio', amount: 50, transactionDate: '2027-01-02', category: 'OTHER' };
 
@@ -128,5 +128,80 @@ describe('finance rows with offline items', () => {
     expect(pendingSubtitle(removal, money)).toBe('Remoção de despesa · R$100 · 2026-12-10');
     const items: OfflineItem[] = [create, removal];
     expect(items).toHaveLength(2);
+  });
+
+  describe('pending edits', () => {
+    const update = (overrides: Partial<OfflineUpdateItem> = {}): OfflineUpdateItem => ({
+      op: 'update',
+      id: 'update:1',
+      resource: 'expense',
+      serverId: 'exp-1',
+      expectedUpdatedAt: '2026-12-10T10:00:00Z',
+      payload: { description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD' },
+      status: 'pending',
+      attempts: 0,
+      createdAt: '2026-12-24T10:00:00Z',
+      ...overrides,
+    });
+
+    it('shows the new content of an unsent edit with a badge and keeps the server updatedAt for the delete reference', () => {
+      const rows = buildFinanceRows([serverExpense, serverIncome], [update()], '2026-12');
+      const row = rows.find(entry => entry.id === 'exp-1')!;
+      expect(row.badge).toEqual({ status: 'pending', label: 'aguardando sincronizar' });
+      expect(row.entry).toMatchObject({ description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD', updatedAt: '2026-12-10T08:00:00Z' });
+      expect(row.conflict).toBeUndefined();
+      expect(sumExpenses(rows)).toBe(120);
+      // O lançamento continua na lista do mês de origem, sem duplicar.
+      expect(rows.filter(entry => entry.id === 'exp-1')).toHaveLength(1);
+    });
+
+    it('shows sending and failed edits with distinct labels', () => {
+      const sending = buildFinanceRows([serverExpense], [update({ status: 'sending' })], '2026-12').find(row => row.id === 'exp-1')!;
+      expect(sending.badge?.label).toBe('enviando');
+      const failed = buildFinanceRows([serverExpense], [update({ status: 'failed', error: 'x', errorKind: 'retryable' })], '2026-12').find(row => row.id === 'exp-1')!;
+      expect(failed.badge?.label).toBe('não sincronizou');
+      expect(failed.conflict).toBeUndefined();
+    });
+
+    it('shows the server version with a conflict badge when the edit is in conflict', () => {
+      const conflictItem = update({
+        status: 'failed',
+        errorKind: 'conflict',
+        error: 'Este lançamento mudou em outro aparelho. Escolha qual versão manter.',
+        conflict: {
+          itemId: 'update:1',
+          local: { description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD' },
+          server: { description: 'Mercado do servidor', amount: 150, transactionDate: '2026-12-11', category: 'OTHER' },
+          serverUpdatedAt: '2026-12-24T12:00:00Z',
+        },
+      });
+      const rows = buildFinanceRows([serverExpense], [conflictItem], '2026-12');
+      const row = rows.find(entry => entry.id === 'exp-1')!;
+      expect(row.conflict).toBe(true);
+      expect(row.badge).toEqual({ status: 'failed', label: 'conflito' });
+      expect(row.entry).toMatchObject({ description: 'Mercado ficticio', amount: 100 });
+      expect(row.item).toBe(conflictItem);
+      expect(sumExpenses(rows)).toBe(100);
+    });
+
+    it('keeps an edit visible for a server income using the income shape without category', () => {
+      const rows = buildFinanceRows([serverIncome], [update({ resource: 'income', serverId: 'inc-1', payload: { description: 'Salario editado', amount: 1200, transactionDate: '2026-12-06' } })], '2026-12');
+      const row = rows.find(entry => entry.id === 'inc-1')!;
+      expect(row.entry).toMatchObject({ description: 'Salario editado', amount: 1200, transactionDate: '2026-12-06' });
+      expect('category' in row.entry).toBe(false);
+      expect(sumExpenses(rows)).toBe(0);
+    });
+
+    it('describes a pending edit and recognizes conflict items', () => {
+      expect(pendingTitle(update())).toBe('Alteração: Mercado editado');
+      expect(pendingSubtitle(update(), money)).toBe('Nova versão · R$120 · 2026-12-10');
+      expect(isConflictItem(update())).toBe(false);
+      expect(isConflictItem(update({ errorKind: 'conflict', conflict: { itemId: 'update:1', local: { description: 'a', amount: 1, transactionDate: '2026-12-10' }, server: { description: 'b', amount: 2, transactionDate: '2026-12-11' } } }))).toBe(true);
+      const conflictedDelete = deleteItem({ status: 'failed', errorKind: 'conflict', conflict: { itemId: 'delete:1', local: { description: 'Mercado ficticio', amount: 100, transactionDate: '2026-12-10' }, server: { description: 'Mercado outro', amount: 110, transactionDate: '2026-12-10' }, serverUpdatedAt: '2026-12-24T12:00:00Z' } });
+      expect(isConflictItem(conflictedDelete)).toBe(true);
+      const rows = buildFinanceRows([serverExpense], [conflictedDelete], '2026-12');
+      expect(rows[0]).toMatchObject({ id: 'exp-1', conflict: true, badge: { status: 'failed', label: 'conflito' } });
+      expect(rows[0]!.entry).toMatchObject({ description: 'Mercado ficticio' });
+    });
   });
 });

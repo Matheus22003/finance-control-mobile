@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps } from 'react';
+import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
+import { ConflictDialog } from '@/components/ConflictDialog';
 import { Screen } from '@/components/Screen';
 import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
@@ -28,6 +29,9 @@ import {
 } from '@/core/finance/transaction-edit';
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
+import { OfflineSubmitError, useOffline } from '@/core/offline/context';
+import { isConflictItem } from '@/core/offline/view';
+import type { ConflictChoice, OfflineConflict } from '@/core/offline/types';
 import { palette, radius } from '@/constants/Colors';
 
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'] as const;
@@ -41,6 +45,13 @@ export default function TransactionEdit() {
   const { id, kind } = useLocalSearchParams<{ id: string; kind: TransactionKind }>();
   const sourceKind: TransactionKind = kind === 'expense' ? 'expense' : 'income';
   const { accessToken, isRestoring, authorizedRequest } = useAuth();
+  const offline = useOffline();
+  const queuedItem = offline.items.find(item => (item.op === 'create' ? item.id === id : item.serverId === id));
+  const queuedId = queuedItem?.id;
+  const localItem = queuedItem && queuedItem.op === 'create' ? queuedItem : null;
+  const itemsRef = useRef(offline.items);
+  itemsRef.current = offline.items;
+  const operationOf = (op: 'update' | 'delete'): 'edit' | 'remove' => (op === 'delete' ? 'remove' : 'edit');
 
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
@@ -49,6 +60,15 @@ export default function TransactionEdit() {
   const [targetKind, setTargetKind] = useState<TransactionKind>(sourceKind);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadedUpdatedAt, setLoadedUpdatedAt] = useState<string | undefined>(undefined);
+  const [conflict, setConflict] = useState<{ itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict } | null>(null);
+  const prefilled = useRef(false);
+  const dirty = useRef(false);
+  const announcedConflict = useRef<string | null>(null);
+
+  function touchDescription(value: string) { dirty.current = true; setDescription(value); }
+  function touchAmount(value: string) { dirty.current = true; setAmount(value); }
+  function touchDate(value: string) { dirty.current = true; setDate(value); }
 
   useEffect(() => {
     setTargetKind(sourceKind);
@@ -58,21 +78,90 @@ export default function TransactionEdit() {
       return;
     }
 
+    // A pessoa já começou a mexer no formulário: nada de recarregar por cima do que ela digitou.
+    if (dirty.current) {
+      setLoading(false);
+      return;
+    }
+
+    // Lançamento que só existe neste celular: edita o conteúdo guardado, sem rede.
+    if (localItem) {
+      if (!prefilled.current) {
+        prefilled.current = true;
+        setDescription(localItem.payload.description);
+        setAmount(String(localItem.payload.amount));
+        setDate(isoDateToBr(localItem.payload.transactionDate));
+        if (localItem.payload.category) setCategory(localItem.payload.category);
+      }
+      setLoading(false);
+      return;
+    }
+
+    if (id.startsWith('local:')) {
+      // O id local não existe mais na fila: o lançamento já foi enviado ao servidor com outro id.
+      setLoading(false);
+      Alert.alert('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
+      router.back();
+      return;
+    }
+
+    // Já existe uma edição ou remoção deste lançamento esperando na fila: parte dela, sem rede.
+    if (queuedItem && queuedItem.op !== 'create') {
+      const pending = queuedItem;
+      if (pending.errorKind === 'conflict' && pending.conflict) {
+        prefilled.current = true;
+        if ('payload' in pending) {
+          setDescription(pending.payload.description);
+          setAmount(String(pending.payload.amount));
+          setDate(isoDateToBr(pending.payload.transactionDate));
+          if (pending.payload.category) setCategory(pending.payload.category);
+        } else {
+          const local = pending.conflict.local;
+          setDescription(local.description);
+          setAmount(String(local.amount));
+          setDate(isoDateToBr(local.transactionDate));
+          if (local.category) setCategory(local.category);
+        }
+        if (announcedConflict.current !== pending.id) {
+          announcedConflict.current = pending.id;
+          setConflict({ itemId: pending.id, operation: operationOf(pending.op), conflict: pending.conflict });
+        }
+        setLoading(false);
+        return;
+      }
+      if (prefilled.current) {
+        setLoading(false);
+        return;
+      }
+      if (pending.op === 'update') {
+        // Edição ainda não enviada: mostra o conteúdo novo que está guardado no aparelho.
+        prefilled.current = true;
+        setDescription(pending.payload.description);
+        setAmount(String(pending.payload.amount));
+        setDate(isoDateToBr(pending.payload.transactionDate));
+        if (pending.payload.category) setCategory(pending.payload.category);
+        setLoading(false);
+        return;
+      }
+    }
+
     setLoading(true);
     void authorizedRequest(token => sourceKind === 'expense'
       ? getExpense(token, id)
       : getIncome(token, id))
       .then(transaction => {
+        prefilled.current = true;
         setDescription(transaction.description);
         setAmount(String(transaction.amount));
         setDate(isoDateToBr(transaction.transactionDate));
+        setLoadedUpdatedAt(transaction.updatedAt);
         if ('category' in transaction && typeof transaction.category === 'string') {
           setCategory(transaction.category);
         }
       })
       .catch(() => Alert.alert('Não foi possível carregar', 'Tente novamente.'))
       .finally(() => setLoading(false));
-  }, [authorizedRequest, id, sourceKind]);
+  }, [authorizedRequest, id, sourceKind, queuedId]);
 
   async function save() {
     const parsedAmount = parseTransactionAmount(amount);
@@ -92,19 +181,45 @@ export default function TransactionEdit() {
     setSaving(true);
     try {
       if (targetKind === sourceKind) {
-        await authorizedRequest(token => sourceKind === 'expense'
-          ? updateExpense(token, id, {
-            description: description.trim(),
-            amount: parsedAmount,
-            transactionDate: transactionDate,
-            category,
-          })
-          : updateIncome(token, id, {
-            description: description.trim(),
-            amount: parsedAmount,
-            transactionDate: transactionDate,
-          }));
+        // Editar despesa/receita simples passa pela fila: com rede envia na hora com o updatedAt
+        // conhecido (e detecta se outro aparelho mudou); sem rede guarda para enviar depois.
+        // Lançamento que só existe no celular é editado no próprio item da fila de criação.
+        const payload = sourceKind === 'expense'
+          ? { description: description.trim(), amount: parsedAmount, transactionDate, category }
+          : { description: description.trim(), amount: parsedAmount, transactionDate };
+        if (localItem) {
+          if (localItem.status === 'sending') {
+            Alert.alert('Não foi possível salvar', 'Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
+            return;
+          }
+          const localResult = await offline.submitUpdate(sourceKind, id, payload);
+          if (localResult.status === 'queued') {
+            Alert.alert('Alteração guardada no aparelho', 'O lançamento ainda não foi enviado ao servidor. A versão atualizada será enviada sozinha quando a conexão voltar.');
+          }
+          router.back();
+          return;
+        }
+        if (id.startsWith('local:')) {
+          // O lançamento sai sozinho da fila ao ser enviado; o id local deixa de existir.
+          Alert.alert('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
+          return;
+        }
+        const knownUpdatedAt = queuedItem && queuedItem.op === 'update' && queuedItem.expectedUpdatedAt ? queuedItem.expectedUpdatedAt : loadedUpdatedAt;
+        const result = await offline.submitUpdate(sourceKind, id, payload, knownUpdatedAt);
+        if (result.status === 'conflict') {
+          setConflict({ itemId: result.itemId, operation: 'edit', conflict: result.conflict });
+          return;
+        }
+        if (result.status === 'queued') {
+          Alert.alert('Alteração guardada no aparelho', 'Sem conexão com o servidor agora. A mudança já aparece nas suas finanças e será enviada sozinha quando a conexão voltar.');
+        }
+        router.back();
       } else {
+        // Trocar despesa por receita (ou o contrário) depende do servidor e fica fora do modo offline.
+        if (!offline.online) {
+          Alert.alert('Sem conexão com o servidor', 'Alterar o tipo do lançamento precisa de internet. Tente novamente quando estiver online.');
+          return;
+        }
         const conversion = buildTransactionConversionRequest(sourceKind, targetKind, {
           description,
           amount: parsedAmount,
@@ -112,17 +227,32 @@ export default function TransactionEdit() {
           category,
         });
         await authorizedRequest(token => convertTransaction(token, id, conversion));
+        router.back();
       }
-
-      router.back();
-    } catch {
+    } catch (error) {
+      const offlineMessage = error instanceof OfflineSubmitError ? error.message : null;
       Alert.alert(
         targetKind === sourceKind ? 'Não foi possível salvar' : 'Não foi possível alterar o tipo',
-        'Tente novamente.',
+        offlineMessage ?? 'Tente novamente.',
       );
     } finally {
       setSaving(false);
     }
+  }
+
+  async function chooseResolution(choice: ConflictChoice) {
+    if (!conflict) return;
+    const result = await offline.resolveConflict(conflict.itemId, choice);
+    if (result === 'failed') {
+      // O servidor mudou de novo entre a comparação e a escolha: o item já traz o novo estado atual.
+      const updated = itemsRef.current.find(item => item.id === conflict.itemId);
+      if (updated && isConflictItem(updated)) {
+        setConflict({ itemId: updated.id, operation: operationOf(updated.op), conflict: updated.conflict });
+      }
+      return;
+    }
+    setConflict(null);
+    router.back();
   }
 
   if (isRestoring) return null;
@@ -163,15 +293,15 @@ export default function TransactionEdit() {
             })}
           </View>
 
-          <Field label="Descrição" value={description} onChangeText={setDescription} colors={colors} />
+          <Field label="Descrição" value={description} onChangeText={touchDescription} colors={colors} />
           <Field
             label="Valor"
             value={amount}
-            onChangeText={setAmount}
+            onChangeText={touchAmount}
             keyboardType="decimal-pad"
             colors={colors}
           />
-          <DateField label="Data" value={date} onChangeText={setDate} colors={colors} editable={!saving} />
+          <DateField label="Data" value={date} onChangeText={touchDate} colors={colors} editable={!saving} />
 
           {targetKind === 'expense' ? (
             <>
@@ -186,7 +316,7 @@ export default function TransactionEdit() {
                       accessibilityLabel={categoryLabel(value)}
                       accessibilityState={{ selected, disabled: saving }}
                       disabled={saving}
-                      onPress={() => setCategory(value)}
+                      onPress={() => { dirty.current = true; setCategory(value); }}
                       style={[
                         styles.category,
                         { backgroundColor: selected ? colors.primary : colors.primarySoft },
@@ -218,6 +348,13 @@ export default function TransactionEdit() {
           </Pressable>
         </View>
       )}
+      <ConflictDialog
+        visible={conflict !== null}
+        operation={conflict?.operation ?? 'edit'}
+        conflict={conflict?.conflict ?? null}
+        onChoose={chooseResolution}
+        onClose={() => setConflict(null)}
+      />
     </Screen>
   );
 }

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type PropsWithChildren } from 're
 import { AppState } from 'react-native';
 import * as Network from 'expo-network';
 
-import { createExpense, createIncome, deleteExpense, deleteIncome } from '@/core/api/finance-api';
+import { createExpense, createIncome, deleteExpense, deleteIncome, updateExpense, updateIncome } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 
@@ -21,8 +21,11 @@ const api: OfflineApi = {
     createIncome(token, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate }, { idempotencyKey }),
   deleteExpense: (token, id, expectedUpdatedAt) => deleteExpense(token, id, { expectedUpdatedAt }),
   deleteIncome: (token, id, expectedUpdatedAt) => deleteIncome(token, id, { expectedUpdatedAt }),
+  updateExpense: (token, id, payload, expectedUpdatedAt) =>
+    updateExpense(token, id, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate, category: payload.category ?? 'OTHER' }, { expectedUpdatedAt }),
+  updateIncome: (token, id, payload, expectedUpdatedAt) =>
+    updateIncome(token, id, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate }, { expectedUpdatedAt }),
 };
-
 function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
@@ -78,6 +81,8 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
         createIncome: (token, payload, key) => resolveApi().createIncome(token, payload, key),
         deleteExpense: (token, id, expected) => resolveApi().deleteExpense(token, id, expected),
         deleteIncome: (token, id, expected) => resolveApi().deleteIncome(token, id, expected),
+        updateExpense: (token, id, payload, expected) => resolveApi().updateExpense(token, id, payload, expected),
+        updateIncome: (token, id, payload, expected) => resolveApi().updateIncome(token, id, payload, expected),
       },
       authorizedRequest: operation => authorizedRef.current(operation),
       checkOnline: () => (onlineRef.current ?? checkOnline)(),
@@ -119,6 +124,8 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
     online: snapshot.online,
     hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
     submitCreate: (resource, payload) => controller.submitCreate({ resource, payload }),
+    submitUpdate: (resource, serverId, payload, expectedUpdatedAt) => controller.submitUpdate({ resource, serverId, payload, expectedUpdatedAt }),
+    resolveConflict: (itemId, choice) => controller.resolveConflict(itemId, choice),
     removeEntry: (resource, serverId, summary, expectedUpdatedAt) => controller.removeEntry({ resource, serverId, summary, expectedUpdatedAt }),
     retry: id => controller.retry(id),
     discard: id => controller.discard(id),

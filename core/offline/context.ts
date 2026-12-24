@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react';
 
-import { OfflineSubmitError, type RemoveResult, type SubmitResult } from './controller';
-import type { OfflineCreatePayload, OfflineItem, OfflineResource, OfflineSummary } from './types';
+import { OfflineSubmitError, type ConflictResult, type RemoveResult, type SubmitResult, type UpdateResult } from './controller';
+import type { ConflictChoice, OfflineCreatePayload, OfflineItem, OfflineResource, OfflineSummary } from './types';
 
 export type OfflineContextValue = {
   items: OfflineItem[];
@@ -9,6 +9,9 @@ export type OfflineContextValue = {
   online: boolean;
   hasPending: boolean;
   submitCreate(resource: OfflineResource, payload: OfflineCreatePayload): Promise<SubmitResult>;
+  /** Edita um lançamento; offline vai para a fila e um conflito volta como `{ status: 'conflict' }`. */
+  submitUpdate(resource: OfflineResource, serverId: string, payload: OfflineCreatePayload, expectedUpdatedAt?: string): Promise<UpdateResult>;
+  resolveConflict(itemId: string, choice: ConflictChoice): Promise<ConflictResult>;
   removeEntry(resource: OfflineResource, serverId: string, summary: OfflineSummary, expectedUpdatedAt?: string): Promise<RemoveResult>;
   retry(id: string): Promise<void>;
   discard(id: string): Promise<void>;
@@ -21,6 +24,8 @@ const detached: OfflineContextValue = {
   online: true,
   hasPending: false,
   submitCreate: async () => { throw new OfflineSubmitError('Não foi possível salvar agora. Tente novamente.'); },
+  submitUpdate: async () => { throw new OfflineSubmitError('Não foi possível salvar agora. Tente novamente.'); },
+  resolveConflict: async () => 'sent',
   removeEntry: async () => 'done',
   retry: async () => undefined,
   discard: async () => undefined,

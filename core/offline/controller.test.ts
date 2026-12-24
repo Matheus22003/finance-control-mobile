@@ -16,7 +16,11 @@ type ServerCall = { method: string; path: string; key?: string; expected?: strin
 
 function makeServer() {
   const calls: ServerCall[] = [];
-  const state = { nextCreate: null as null | (() => Promise<unknown>), nextDelete: null as null | (() => Promise<unknown>) };
+  const state = {
+    nextCreate: null as null | (() => Promise<unknown>),
+    nextDelete: null as null | (() => Promise<unknown>),
+    nextUpdate: null as null | (() => Promise<unknown>),
+  };
   const api: OfflineApi = {
     createExpense: async (_token, payload, key) => {
       calls.push({ method: 'POST', path: '/finance/expenses', key, body: payload });
@@ -33,6 +37,14 @@ function makeServer() {
     deleteIncome: async (_token, id, expected) => {
       calls.push({ method: 'DELETE', path: `/finance/incomes/${id}`, expected });
       return state.nextDelete ? state.nextDelete() : undefined;
+    },
+    updateExpense: async (_token, id, payload, expected) => {
+      calls.push({ method: 'PUT', path: `/finance/expenses/${id}`, expected, body: payload });
+      return state.nextUpdate ? state.nextUpdate() : { id };
+    },
+    updateIncome: async (_token, id, payload, expected) => {
+      calls.push({ method: 'PUT', path: `/finance/incomes/${id}`, expected, body: payload });
+      return state.nextUpdate ? state.nextUpdate() : { id };
     },
   };
   return { api, calls, state };
@@ -125,6 +137,24 @@ describe('offline queue controller', () => {
     expect(parseQueue('not json').items).toEqual([]);
     expect(parseQueue('{"version":99,"items":[]}').items).toEqual([]);
     expect(parseQueue(JSON.stringify({ version: 1, items: [{ op: 'create', id: 'x' }, { op: 'unknown' }] })).items).toEqual([]);
+  });
+
+  it('validates update items and conflict state from disk', () => {
+    const valid = {
+      op: 'update', id: 'update:1', resource: 'expense', serverId: 'srv-1', expectedUpdatedAt: '2026-12-20T10:00:00Z',
+      payload: { description: 'Cafe editado', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' },
+      status: 'failed', attempts: 1, errorKind: 'conflict',
+      conflict: { itemId: 'update:1', local: { description: 'Cafe editado', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' }, server: { description: 'Cafe servidor', amount: 20, transactionDate: '2026-12-21', category: 'FOOD' }, serverUpdatedAt: '2026-12-24T12:00:00Z' },
+      createdAt: '2026-12-24T10:00:00Z',
+    };
+    const parsed = parseQueue(JSON.stringify({ version: 1, items: [valid] }));
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]).toMatchObject({ op: 'update', errorKind: 'conflict', conflict: { serverUpdatedAt: '2026-12-24T12:00:00Z' } });
+    const { expectedUpdatedAt: _omit, ...withoutVersion } = valid;
+    expect(parseQueue(JSON.stringify({ version: 1, items: [withoutVersion] })).items).toEqual([]);
+    expect(parseQueue(JSON.stringify({ version: 1, items: [{ ...valid, payload: { description: 'x', amount: -1, transactionDate: '2026-12-24' } }] })).items).toEqual([]);
+    expect(parseQueue(JSON.stringify({ version: 1, items: [{ ...valid, conflict: { itemId: 'update:1' } }] })).items).toEqual([]);
+    expect(parseQueue(JSON.stringify({ version: 1, items: [{ ...valid, errorKind: 'bogus' }] })).items).toEqual([]);
   });
 
   it('retries 503/504/timeout with growing waits and the same Idempotency-Key until the server confirms', async () => {
@@ -567,5 +597,260 @@ describe('offline queue controller', () => {
     await controller.syncNow();
     expect(server.calls).toHaveLength(2);
     expect(controller.items()).toEqual([]);
+  });
+
+  describe('editing offline', () => {
+    const updatePayload = { description: 'Cafe editado', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' };
+
+    it('sends an edit immediately with the known updatedAt when online', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+
+      expect(result).toEqual({ status: 'sent' });
+      expect(server.calls).toHaveLength(1);
+      expect(server.calls[0]).toMatchObject({ method: 'PUT', path: '/finance/expenses/srv-exp', expected: '2026-12-24T10:00:00Z', body: updatePayload });
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('queues the edit offline, keeps it across restart and sends it with X-Expected-Updated-At later', async () => {
+      const first = makeController();
+      await first.controller.setActiveUser('user-a');
+      await settle();
+      first.online.value = false;
+      await first.controller.syncNow();
+
+      const result = await first.controller.submitUpdate({ resource: 'income', serverId: 'srv-inc', expectedUpdatedAt: '2026-12-24T11:00:00Z', payload: { description: 'Freela editado', amount: 60, transactionDate: '2026-12-24' } });
+      expect(result).toEqual({ status: 'queued' });
+      expect(first.server.calls).toHaveLength(0);
+      expect(first.controller.items()[0]).toMatchObject({ op: 'update', status: 'pending', serverId: 'srv-inc', expectedUpdatedAt: '2026-12-24T11:00:00Z' });
+
+      const persisted = JSON.parse(JSON.stringify(first.storage.data)) as Record<string, OfflineQueue>;
+      const restarted = makeController({ storage: createMemoryStorage(persisted) });
+      await restarted.controller.setActiveUser('user-a');
+      await settle();
+
+      expect(restarted.server.calls).toHaveLength(1);
+      expect(restarted.server.calls[0]).toMatchObject({ method: 'PUT', path: '/finance/incomes/srv-inc', expected: '2026-12-24T11:00:00Z' });
+      expect(restarted.controller.items()).toEqual([]);
+    });
+
+    it('retries the edit with the same expected version on 503 and keeps the newer content when edited twice offline', async () => {
+      const { controller, server, online } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      online.value = false;
+      await controller.syncNow();
+
+      await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: { ...updatePayload, amount: 20 } });
+      expect(controller.items()).toHaveLength(1);
+      expect(controller.items()[0]).toMatchObject({ op: 'update', payload: { amount: 20 }, expectedUpdatedAt: '2026-12-24T10:00:00Z' });
+
+      server.state.nextUpdate = vi.fn()
+        .mockRejectedValueOnce(new ApiError('indisponivel', 503))
+        .mockResolvedValueOnce({ id: 'srv-exp' });
+      online.value = true;
+      await controller.syncNow();
+      expect(controller.items()[0]).toMatchObject({ status: 'pending', attempts: 1, nextAttemptAt: expect.any(String) });
+
+      await settle(DEFAULT_BACKOFF_MS[0]!);
+      expect(server.calls.filter(call => call.method === 'PUT')).toHaveLength(2);
+      expect(server.calls[0]).toMatchObject({ expected: '2026-12-24T10:00:00Z', body: { amount: 20 } });
+      expect(server.calls[1]).toMatchObject({ expected: '2026-12-24T10:00:00Z', body: { amount: 20 } });
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('enqueues a conflict with the server current state on 409 STALE_VERSION and does not retry it automatically', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      const current = { id: 'srv-exp', description: 'Mercado do servidor', amount: 99.9, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00.123456Z' };
+      server.state.nextUpdate = vi.fn().mockRejectedValue(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current }));
+
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+
+      expect(result.status).toBe('conflict');
+      if (result.status !== 'conflict') throw new Error('expected conflict');
+      expect(result.conflict).toEqual({
+        itemId: result.itemId,
+        local: { description: 'Cafe editado', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' },
+        server: { description: 'Mercado do servidor', amount: 99.9, transactionDate: '2026-12-20', category: 'FOOD' },
+        serverUpdatedAt: '2026-12-24T12:30:00.123456Z',
+      });
+      const item = controller.items()[0]!;
+      expect(item).toMatchObject({ op: 'update', status: 'failed', errorKind: 'conflict' });
+      expect(server.calls).toHaveLength(1);
+
+      // Tentar de novo sozinho não resolve conflito e não gera novo PUT.
+      await controller.retry(item.id);
+      await settle(120000);
+      expect(server.calls).toHaveLength(1);
+      expect(controller.items()[0]!.errorKind).toBe('conflict');
+
+      // Reinício preserva o conflito para a tela poder resolvê-lo depois.
+      const restarted = parseQueue(JSON.stringify(controller.items().length ? { version: 1, items: controller.items() } : null));
+      expect(restarted.items[0]).toMatchObject({ errorKind: 'conflict', conflict: { serverUpdatedAt: '2026-12-24T12:30:00.123456Z' } });
+    });
+
+    it('resolves a conflict by keeping the phone version: replays with the server version as expected and succeeds', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      const current = { id: 'srv-exp', description: 'Mercado do servidor', amount: 99.9, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00Z' };
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current }));
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      if (result.status !== 'conflict') throw new Error('expected conflict');
+
+      server.state.nextUpdate = null;
+      expect(await controller.resolveConflict(result.itemId, { type: 'use-local' })).toBe('sent');
+
+      const puts = server.calls.filter(call => call.method === 'PUT');
+      expect(puts).toHaveLength(2);
+      expect(puts[1]).toMatchObject({ path: '/finance/expenses/srv-exp', expected: '2026-12-24T12:30:00Z', body: updatePayload });
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('resolves a conflict by keeping the server version: drops the edit without another request', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current: { description: 'Servidor', amount: 5, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00Z' } }));
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      if (result.status !== 'conflict') throw new Error('expected conflict');
+
+      expect(await controller.resolveConflict(result.itemId, { type: 'use-server' })).toBe('discarded');
+      expect(controller.items()).toEqual([]);
+      expect(server.calls).toHaveLength(1);
+    });
+
+    it('resolves a conflict by keeping both: the phone version becomes a new entry with the same fields', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current: { description: 'Servidor', amount: 5, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00Z' } }));
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      if (result.status !== 'conflict') throw new Error('expected conflict');
+
+      expect(await controller.resolveConflict(result.itemId, { type: 'keep-both', description: 'Cafe editado (copia do celular)' })).toBe('sent');
+      expect(controller.items()).toEqual([]);
+      const posts = server.calls.filter(call => call.method === 'POST');
+      expect(posts).toHaveLength(1);
+      expect(posts[0]).toMatchObject({ path: '/finance/expenses', body: { description: 'Cafe editado (copia do celular)', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' }, key: expect.any(String) });
+    });
+
+    it('keeps both offline when the new entry cannot be sent yet', async () => {
+      const { controller, server, online } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current: { description: 'Servidor', amount: 5, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00Z' } }));
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      if (result.status !== 'conflict') throw new Error('expected conflict');
+
+      online.value = false;
+      await controller.syncNow();
+      expect(await controller.resolveConflict(result.itemId, { type: 'keep-both' })).toBe('queued');
+      expect(controller.items()).toHaveLength(1);
+      expect(controller.items()[0]).toMatchObject({ op: 'create', status: 'pending', resource: 'expense', payload: { description: 'Cafe editado', amount: 15 } });
+
+      online.value = true;
+      await controller.syncNow();
+      expect(controller.items()).toEqual([]);
+      expect(server.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    });
+
+    it('treats 404 on edit as terminal with guidance and does not keep retrying', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('nao encontrado', 404));
+
+      await expect(controller.submitUpdate({ resource: 'income', serverId: 'srv-gone', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: { description: 'X', amount: 1, transactionDate: '2026-12-24' } })).rejects.toThrow('não existe mais no servidor');
+      expect(controller.items()).toEqual([]);
+      await settle(120000);
+      expect(server.calls).toHaveLength(1);
+    });
+
+    it('edits a local-only entry in place without calling the server; the send uses the new content', async () => {
+      const { controller, server, online } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      online.value = false;
+      await controller.syncNow();
+      await controller.submitCreate({ resource: 'expense', payload: { description: 'Cafe ficticio', amount: 12.5, transactionDate: '2026-12-24', category: 'FOOD' } });
+      const localId = controller.items()[0]!.id;
+      expect(localId.startsWith('local:')).toBe(true);
+
+      const result = await controller.submitUpdate({ resource: 'expense', serverId: localId, payload: { description: 'Cafe maior', amount: 18, transactionDate: '2026-12-24', category: 'FOOD' } });
+      expect(result).toEqual({ status: 'queued' });
+      expect(controller.items()).toHaveLength(1);
+      expect(controller.items()[0]).toMatchObject({ op: 'create', id: localId, payload: { description: 'Cafe maior', amount: 18 } });
+      const localItem = controller.items()[0]!;
+      expect(localItem.op === 'create' ? localItem.idempotencyKey : null).toBe('id-2');
+      expect(server.calls).toHaveLength(0);
+
+      online.value = true;
+      await controller.syncNow();
+      expect(server.calls).toHaveLength(1);
+      expect(server.calls[0]).toMatchObject({ method: 'POST', key: 'id-2', body: { description: 'Cafe maior', amount: 18 } });
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('replaces a pending delete of the same entry, and removes a pending edit when the entry is deleted', async () => {
+      const { controller, server, online } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      online.value = false;
+      await controller.syncNow();
+      await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      expect(controller.items()[0]!.op).toBe('update');
+
+      // Remover offline depois de editar: parte da versão do servidor e dispensa a edição pendente.
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-exp', summary: { description: 'Cafe', amount: 15, transactionDate: '2026-12-24' } })).toBe('queued');
+      expect(controller.items()).toHaveLength(1);
+      expect(controller.items()[0]).toMatchObject({ op: 'delete', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z' });
+
+      online.value = true;
+      await controller.syncNow();
+      expect(server.calls).toHaveLength(1);
+      expect(server.calls[0]).toMatchObject({ method: 'DELETE', path: '/finance/expenses/srv-exp', expected: '2026-12-24T10:00:00Z' });
+    });
+
+    it('turning a delete into an edit conflict keeps the removal at conflict state with the server snapshot', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      const current = { id: 'srv-exp', description: 'Servidor mudou', amount: 77, transactionDate: '2026-12-21', category: 'OTHER', updatedAt: '2026-12-24T13:00:00Z' };
+      server.state.nextDelete = vi.fn().mockRejectedValue(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current }));
+      const summary = { description: 'Cafe', amount: 15, transactionDate: '2026-12-24' };
+
+      const result = await controller.removeEntry({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', summary });
+      expect(result).toBe('failed');
+      const item = controller.items()[0]!;
+      expect(item).toMatchObject({ op: 'delete', errorKind: 'conflict', conflict: { local: summary, server: { description: 'Servidor mudou', amount: 77, transactionDate: '2026-12-21', category: 'OTHER' }, serverUpdatedAt: '2026-12-24T13:00:00Z' } });
+
+      // "Remover mesmo assim": repete a remoção usando a versão atual do servidor.
+      const itemId = item.id;
+      server.state.nextDelete = null;
+      expect(await controller.resolveConflict(itemId, { type: 'use-local' })).toBe('sent');
+      expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(2);
+      expect(server.calls[1]).toMatchObject({ expected: '2026-12-24T13:00:00Z' });
+      expect(controller.items()).toEqual([]);
+    });
+
+    it('an edit conflict left on disk blocks a new edit of the same entry and returns the conflict again', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextUpdate = vi.fn().mockRejectedValueOnce(new ApiError('Stale version', 409, 'STALE_VERSION', { code: 'STALE_VERSION', current: { description: 'Servidor', amount: 5, transactionDate: '2026-12-20', category: 'FOOD', updatedAt: '2026-12-24T12:30:00Z' } }));
+      const first = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: updatePayload });
+      if (first.status !== 'conflict') throw new Error('expected conflict');
+
+      const second = await controller.submitUpdate({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', payload: { ...updatePayload, amount: 50 } });
+      expect(second).toEqual(first);
+      expect(server.calls).toHaveLength(1);
+    });
   });
 });

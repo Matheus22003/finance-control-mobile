@@ -75,6 +75,24 @@ describe('request', () => {
     expect((error as ApiError).code).toBeNull();
   });
 
+  it('keeps the problem body so a version conflict can carry the current server state', async () => {
+    const current = { id: 'exp-1', description: 'Mercado', amount: 12.34, transactionDate: '2026-12-24', category: 'FOOD', updatedAt: '2026-12-24T12:00:00Z' };
+    stubFetch(respondWith(409, {
+      title: 'Stale version',
+      detail: 'The expense changed since it was read. The current state is in the current property.',
+      code: 'STALE_VERSION',
+      current,
+    }));
+
+    const error = await request('/api/v1/finance/expenses/exp-1', { method: 'PUT', body: '{}' }, 'token').catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(409);
+    expect((error as ApiError).code).toBe('STALE_VERSION');
+    expect((error as ApiError).problem).toMatchObject({ code: 'STALE_VERSION', current });
+    expect((error as ApiError).message).toBe('The expense changed since it was read. The current state is in the current property.');
+  });
+
   it('falls back to the problem title when no detail is present', async () => {
     stubFetch(respondWith(403, { title: 'Email not confirmed' }));
 

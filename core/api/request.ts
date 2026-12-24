@@ -5,11 +5,14 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string | null;
+  /** Corpo do problema (RFC 7807) quando o servidor enviou um; ex.: `current` no 409 STALE_VERSION. */
+  readonly problem: Record<string, unknown> | null;
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(message: string, status: number, code: string | null = null, problem: Record<string, unknown> | null = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.problem = problem;
   }
 }
 
@@ -39,6 +42,7 @@ export async function request<T>(
         detail?.detail || detail?.title || 'Não foi possível concluir a solicitação.',
         response.status,
         typeof detail?.code === 'string' ? detail.code : null,
+        detail && typeof detail === 'object' && !Array.isArray(detail) ? detail as Record<string, unknown> : null,
       );
     }
     if (response.status === 204) return undefined as T;
