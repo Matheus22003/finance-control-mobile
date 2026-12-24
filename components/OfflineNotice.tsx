@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOffline } from '@/core/offline/context';
@@ -79,3 +79,18 @@ const styles = StyleSheet.create({
   buttonText: { fontFamily: 'Inter_700Bold', fontSize: 14 },
   disabled: { opacity: 0.6 },
 });
+
+/**
+ * "Bloqueio offline" disparado por um toque numa ação que depende do servidor (ex.: enviar um
+ * convite sem internet): guarda a frase da ação para a tela mostrar no próprio OfflineNotice,
+ * com o mesmo cartão e o botão "Verificar conexão". Nunca abre Modal nem pop-up nativo.
+ * Devolve [frase da ação ou null, bloquear]; zera sozinho quando a conexão volta.
+ */
+export function useOfflineGate(active: boolean): [string | null, (action: string) => void] {
+  const [action, setAction] = useState<string | null>(null);
+  useEffect(() => {
+    if (!active) setAction(null);
+  }, [active]);
+  const block = useCallback((next: string) => setAction(next), []);
+  return [active ? action : null, block];
+}

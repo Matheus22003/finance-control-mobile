@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { router, Redirect } from 'expo-router';
 
-import { OfflineNotice } from '@/components/OfflineNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { getSettlement, recordSettlementTransfer, type Settlement, type SimplifiedTransfer } from '@/core/api/debts-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -22,6 +22,8 @@ export default function SettlementScreen() {
   offlineRef.current = offline.offline;
   const [plan, setPlan] = useState<Settlement | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
   const load = useCallback(async (force = false) => {
@@ -36,11 +38,11 @@ export default function SettlementScreen() {
       setPlan(nextPlan);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) Alert.alert('Não foi possível calcular', 'Tente novamente.');
+      if (!offlineRef.current) showNotice('Não foi possível calcular', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest]);
+  }, [authorizedRequest, showNotice]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useScreenRefresh(load);
 
@@ -53,13 +55,13 @@ export default function SettlementScreen() {
 
   async function record(transfer: SimplifiedTransfer) {
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('registrar a transferência'));
+      blockOffline('registrar a transferência');
       return;
     }
     try {
       await authorizedRequest(token => recordSettlementTransfer(token, { fromPersonId: transfer.fromIdentityId, toPersonId: transfer.toIdentityId, amount: transfer.amount }));
       void load();
-    } catch { Alert.alert('Não foi possível registrar a transferência', 'Tente novamente.'); }
+    } catch { showNotice('Não foi possível registrar a transferência', 'Tente novamente.'); }
   }
 
   if (isRestoring) return null;
@@ -70,7 +72,7 @@ export default function SettlementScreen() {
       <Pressable onPress={() => router.back()}><Text style={[s.back, { color: c.primary }]}>‹ Voltar</Text></Pressable>
       <Text style={[s.title, { color: c.text }]}>Liquidação simplificada</Text>
       <Text style={[s.muted, { color: c.textMuted }]}>O Finance Control calcula o menor conjunto de transferências para fechar as dívidas abertas.</Text>
-      {blocked ? <OfflineNotice message="calcular a liquidação e registrar transferências" onRetry={retry} /> : null}
+      {blocked ? <OfflineNotice message={offlineAction ?? 'calcular a liquidação e registrar transferências'} onRetry={retry} /> : null}
       {!blocked && loading && !plan ? <ActivityIndicator color={c.primary} /> : !blocked && plan ? (
         <>
           <View style={[s.summary, { backgroundColor: c.primary }]}>
@@ -95,6 +97,7 @@ export default function SettlementScreen() {
           )) : <Text style={[s.muted, { color: c.textMuted }]}>Não há transferências pendentes para simplificar.</Text>}
         </>
       ) : null}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

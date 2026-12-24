@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Pressable,
   StyleSheet,
   Text,
@@ -11,6 +10,9 @@ import {
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
 import { ConflictDialog } from '@/components/ConflictDialog';
+import { useDiscreetNotice } from '@/components/DiscreetNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
@@ -65,6 +67,10 @@ export default function TransactionEdit() {
   const prefilled = useRef(false);
   const dirty = useRef(false);
   const announcedConflict = useRef<string | null>(null);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const discreetNotice = useDiscreetNotice();
+  // Trocar o tipo depende do servidor: sem conexão o aviso fica no próprio cartão OfflineNotice, sem pop-up.
+  const [offlineAction, blockOffline] = useOfflineGate(!offline.online);
 
   function touchDescription(value: string) { dirty.current = true; setDescription(value); }
   function touchAmount(value: string) { dirty.current = true; setAmount(value); }
@@ -100,7 +106,8 @@ export default function TransactionEdit() {
     if (id.startsWith('local:')) {
       // O id local não existe mais na fila: o lançamento já foi enviado ao servidor com outro id.
       setLoading(false);
-      Alert.alert('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
+      // Já está no servidor: aviso discreto (sobrevive ao voltar para Finanças) e retorna.
+      discreetNotice.show('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
       router.back();
       return;
     }
@@ -159,20 +166,20 @@ export default function TransactionEdit() {
           setCategory(transaction.category);
         }
       })
-      .catch(() => Alert.alert('Não foi possível carregar', 'Tente novamente.'))
+      .catch(() => showNotice('Não foi possível carregar', 'Tente novamente.'))
       .finally(() => setLoading(false));
-  }, [authorizedRequest, id, sourceKind, queuedId]);
+  }, [authorizedRequest, discreetNotice, id, showNotice, sourceKind, queuedId]);
 
   async function save() {
     const parsedAmount = parseTransactionAmount(amount);
     const transactionDate = brDateToIso(date);
     if (!description.trim() || parsedAmount === null || parsedAmount <= 0 || !transactionDate) {
-      Alert.alert('Revise os dados', 'Informe descrição, valor positivo e uma data válida (dd/mm/aaaa).');
+      showNotice('Revise os dados', 'Informe descrição, valor positivo e uma data válida (dd/mm/aaaa).');
       return;
     }
 
     if (targetKind === 'expense' && !category) {
-      Alert.alert('Selecione uma categoria', 'Escolha uma categoria para a despesa.');
+      showNotice('Selecione uma categoria', 'Escolha uma categoria para a despesa.');
       return;
     }
 
@@ -189,19 +196,19 @@ export default function TransactionEdit() {
           : { description: description.trim(), amount: parsedAmount, transactionDate };
         if (localItem) {
           if (localItem.status === 'sending') {
-            Alert.alert('Não foi possível salvar', 'Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
+            showNotice('Não foi possível salvar', 'Este lançamento está sendo enviado agora. Espere um instante e tente de novo.');
             return;
           }
           const localResult = await offline.submitUpdate(sourceKind, id, payload);
           if (localResult.status === 'queued') {
-            Alert.alert('Alteração guardada no aparelho', 'O lançamento ainda não foi enviado ao servidor. A versão atualizada será enviada sozinha quando a conexão voltar.');
+            discreetNotice.show('Alteração guardada no aparelho', 'O lançamento ainda não foi enviado ao servidor. A versão atualizada será enviada sozinha quando a conexão voltar.');
           }
           router.back();
           return;
         }
         if (id.startsWith('local:')) {
           // O lançamento sai sozinho da fila ao ser enviado; o id local deixa de existir.
-          Alert.alert('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
+          discreetNotice.show('Este lançamento já foi enviado', 'Ele saiu do modo offline e já está no servidor. Volte para Finanças e edite por lá.');
           return;
         }
         const knownUpdatedAt = queuedItem && queuedItem.op === 'update' && queuedItem.expectedUpdatedAt ? queuedItem.expectedUpdatedAt : loadedUpdatedAt;
@@ -211,13 +218,13 @@ export default function TransactionEdit() {
           return;
         }
         if (result.status === 'queued') {
-          Alert.alert('Alteração guardada no aparelho', 'Sem conexão com o servidor agora. A mudança já aparece nas suas finanças e será enviada sozinha quando a conexão voltar.');
+          discreetNotice.show('Alteração guardada no aparelho', 'Sem conexão com o servidor agora. A mudança já aparece nas suas finanças e será enviada sozinha quando a conexão voltar.');
         }
         router.back();
       } else {
         // Trocar despesa por receita (ou o contrário) depende do servidor e fica fora do modo offline.
         if (!offline.online) {
-          Alert.alert('Sem conexão com o servidor', 'Alterar o tipo do lançamento precisa de internet. Tente novamente quando estiver online.');
+          blockOffline('alterar o tipo do lançamento');
           return;
         }
         const conversion = buildTransactionConversionRequest(sourceKind, targetKind, {
@@ -231,7 +238,7 @@ export default function TransactionEdit() {
       }
     } catch (error) {
       const offlineMessage = error instanceof OfflineSubmitError ? error.message : null;
-      Alert.alert(
+      showNotice(
         targetKind === sourceKind ? 'Não foi possível salvar' : 'Não foi possível alterar o tipo',
         offlineMessage ?? 'Tente novamente.',
       );
@@ -336,6 +343,8 @@ export default function TransactionEdit() {
             </>
           ) : null}
 
+          {offlineAction ? <OfflineNotice message={offlineAction} /> : null}
+
           <Pressable
             accessibilityRole="button"
             disabled={saving}
@@ -348,6 +357,7 @@ export default function TransactionEdit() {
           </Pressable>
         </View>
       )}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
       <ConflictDialog
         visible={conflict !== null}
         operation={conflict?.operation ?? 'edit'}

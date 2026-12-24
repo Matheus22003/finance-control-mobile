@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, Share, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, Share, StyleSheet, Text, View } from 'react-native';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 
 import { Brand } from '@/components/Brand';
-import { OfflineNotice } from '@/components/OfflineNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { downloadReportCsv, getReportOverview, type ReportOverview } from '@/core/api/finance-api';
@@ -12,7 +13,6 @@ import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 import { formatReportOutcome } from '@/core/finance/report-summary';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { createReportCache, type CachedReport } from '@/core/offline/report-cache';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
@@ -46,6 +46,9 @@ export default function Reports() {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  // Exportar offline cai no mesmo cartão de aviso (OfflineNotice) com a ação pedida, sem pop-up.
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const rangeKey = `${from}:${to}`;
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
@@ -141,7 +144,7 @@ export default function Reports() {
 
   async function exportCsv() {
     if (isOffline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('exportar o relatório em CSV'));
+      blockOffline('exportar o relatório em CSV');
       return;
     }
     setExporting(true);
@@ -158,7 +161,7 @@ export default function Reports() {
         await Share.share({ message: csv, title: 'Relatório Finance Control' });
       }
     } catch {
-      Alert.alert('Não foi possível exportar', 'Verifique sua conexão e tente novamente.');
+      showNotice('Não foi possível exportar', 'Verifique sua conexão e tente novamente.');
     } finally {
       setExporting(false);
     }
@@ -222,7 +225,7 @@ export default function Reports() {
       ) : null}
 
       {isOffline && !shown ? (
-        <OfflineNotice message="carregar relatórios" onRetry={async () => { await offline.refreshOnline().catch(() => false); }} />
+        <OfflineNotice message={offlineAction ?? 'carregar relatórios'} onRetry={async () => { await offline.refreshOnline().catch(() => false); }} />
       ) : null}
 
       {!isOffline && loading && !shown ? <ActivityIndicator color={colors.primary} /> : null}
@@ -305,8 +308,10 @@ export default function Reports() {
               Exportar CSV precisa de internet. Os números acima continuam disponíveis para consulta.
             </Text>
           ) : null}
+          {isOffline && offlineAction ? <OfflineNotice message={offlineAction} /> : null}
         </>
       ) : null}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

@@ -28,6 +28,7 @@ vi.mock('react-native', async () => {
     React.createElement(name, props, props.children);
   return {
     ActivityIndicator: host('ActivityIndicator'),
+    Modal: host('Modal'),
     Alert: { alert: testState.alert },
     Pressable: host('Pressable'),
     RefreshControl: host('RefreshControl'),
@@ -255,6 +256,23 @@ describe('reports without connection', () => {
     expect(text).toContain('R$ 340,00');
     expect(pressables(root, 'Exportar CSV')[0]!.props.disabled).toBe(false);
     expect(pressables(root, 'Período anterior')[0]!.props.disabled).toBe(false);
+  });
+
+  it('shows the export failure in the design-system notice dialog instead of a native pop-up', async () => {
+    testState.getReportOverview.mockResolvedValue(report(120));
+    testState.downloadReportCsv.mockRejectedValue(new TypeError('Network request failed'));
+    const root = await renderScreen();
+    await press(root, 'Exportar CSV');
+    expect(testState.alert).not.toHaveBeenCalled();
+    const modals = root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true });
+    expect(modals).toHaveLength(1);
+    const card = root.container.queryAll(instance => instance.props.accessibilityRole === 'alert' && instance.props.accessibilityViewIsModal === true, { includeSelf: true });
+    expect(card).toHaveLength(1);
+    expect(getTextContent(card[0]!)).toBe('!Não foi possível exportarVerifique sua conexão e tente novamente.Entendi');
+    await press(root, 'Entendi');
+    expect(root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true })).toHaveLength(0);
+    // O relatório continua na tela depois de fechar o aviso.
+    expect(getAllText(root)).toContain('R$ 120,00');
   });
 
   it('exports the CSV online as before', async () => {

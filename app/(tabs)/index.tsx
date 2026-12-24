@@ -1,9 +1,11 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
 
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { useDiscreetNotice } from '@/components/DiscreetNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { IntelligentAnalysis } from '@/components/IntelligentAnalysis';
 import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
@@ -42,6 +44,8 @@ function AccountHome() {
   const [loadError, setLoadError] = useState(false);
   const [sendingPush, setSendingPush] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const discreetNotice = useDiscreetNotice();
   const pushTestEnabled = isPushTestEnabled(__DEV__);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
@@ -77,13 +81,13 @@ function AccountHome() {
         body: 'Notificação de teste recebida com sucesso.',
         route: '/(tabs)',
       }));
-      Alert.alert('Push enviado', `${result.acceptedCount} dispositivo(s) aceito(s) pelo Expo.`);
+      discreetNotice.show('Push enviado', `${result.acceptedCount} dispositivo(s) aceito(s) pelo Expo.`);
     } catch {
-      Alert.alert('Push não enviado', 'O sender não está disponível no staging ou não há dispositivo registrado.');
+      showNotice('Push não enviado', 'O sender não está disponível no staging ou não há dispositivo registrado.');
     } finally {
       setSendingPush(false);
     }
-  }, [authorizedRequest, pushTestEnabled]);
+  }, [authorizedRequest, discreetNotice, pushTestEnabled, showNotice]);
 
   return <Screen avoidKeyboard keyboardShouldPersistTaps="always" refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <View style={styles.header}>
@@ -122,6 +126,7 @@ function AccountHome() {
       onConfirm={() => { setConfirmSignOut(false); void signOut(); }}
       onCancel={() => setConfirmSignOut(false)}
     />
+    <NoticeDialog notice={notice} onClose={closeNotice} />
   </Screen>;
 }
 function Action({

@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { Screen } from '@/components/Screen';
-import { OfflineNotice } from '@/components/OfflineNotice';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { useColorScheme } from '@/components/useColorScheme';
 import { createDebt, getPeople, type Person } from '@/core/api/debts-api';
 import { getGroups, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { formatCents, isValidSplit, parseAmountToCents, remainingCents, type Share } from '@/core/finance/split';
 import { categoryLabel } from '@/core/finance/labels';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -33,6 +33,8 @@ export default function DebtCreate() {
   const [category, setCategory] = useState('FOOD');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
 
@@ -53,11 +55,11 @@ export default function DebtCreate() {
       setGroups(nextGroups);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) Alert.alert('Não foi possível carregar participantes', 'Tente novamente.');
+      if (!offlineRef.current) showNotice('Não foi possível carregar participantes', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest]);
+  }, [authorizedRequest, showNotice]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -111,11 +113,11 @@ export default function DebtCreate() {
 
   async function save() {
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('criar uma dívida'));
+      blockOffline('criar uma dívida');
       return;
     }
     if (!description.trim() || totalCents === null || !payer || !splitIsValid) {
-      Alert.alert('Revise a dívida', 'Informe descrição, valor total e uma divisão que some exatamente o total.');
+      showNotice('Revise a dívida', 'Informe descrição, valor total e uma divisão que some exatamente o total.');
       return;
     }
     setSaving(true);
@@ -131,7 +133,7 @@ export default function DebtCreate() {
       }));
       router.replace('/debts');
     } catch {
-      Alert.alert('Não foi possível criar', 'Confira os participantes e tente novamente.');
+      showNotice('Não foi possível criar', 'Confira os participantes e tente novamente.');
     } finally {
       setSaving(false);
     }
@@ -144,7 +146,7 @@ export default function DebtCreate() {
       </Pressable>
       <Text style={[s.title, { color: colors.text }]}>Nova dívida</Text>
 
-      {offline.offline ? <OfflineNotice message="criar uma dívida" onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : (
+      {offline.offline ? <OfflineNotice message={offlineAction ?? 'criar uma dívida'} onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : (
         <View style={[s.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Field label="Descrição" value={description} onChangeText={setDescription} placeholder="Ex.: Jantar de sexta" colors={colors} />
           <Field label="Valor total" value={totalInput} onChangeText={changeTotal} keyboardType="decimal-pad" placeholder="0,00" colors={colors} />
@@ -223,6 +225,7 @@ export default function DebtCreate() {
           </Pressable>
         </View>
       )}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

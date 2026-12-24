@@ -28,6 +28,7 @@ vi.mock('react-native', async () => {
     React.createElement(name, props, props.children);
   return {
     ActivityIndicator: host('ActivityIndicator'),
+    Modal: host('Modal'),
     Alert: { alert: testState.alert },
     Pressable: host('Pressable'),
     RefreshControl: host('RefreshControl'),
@@ -258,6 +259,47 @@ describe('debts and friends screens without connection', () => {
     await press(root, 'Criar com amigos');
     expect(fetchMock).not.toHaveBeenCalled();
     expect(testState.alert).not.toHaveBeenCalled();
+  });
+
+  it('Friends: a forced invite tap while offline explains the action inside the existing OfflineNotice, with no Modal or native dialog', async () => {
+    testState.online = false;
+    const root = await renderScreen(<Friends />);
+    expect(getAllText(root)).toContain('Ver amigos, convidar pessoas e criar grupos precisa de internet. Conecte-se e tente novamente.');
+
+    // A pessoa digitou e-mail e nome do grupo, e o toque chega aos botões desligados (estado de corrida).
+    const [emailInput, groupInput] = root.container.queryAll(instance => instance.type === 'TextInput');
+    await act(async () => { emailInput!.props.onChangeText?.('amiga@example.invalid'); groupInput!.props.onChangeText?.('Viagem ficticia'); await flush(); });
+    await press(root, 'Enviar convite');
+    await press(root, 'Criar com amigos');
+
+    // O mesmo cartão OfflineNotice do design system passa a explicar a ação pedida; nada de pop-up, Modal ou fetch.
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true })).toHaveLength(0);
+    const cards = root.container.queryAll(instance => instance.props.accessibilityRole === 'alert', { includeSelf: true });
+    expect(cards).toHaveLength(1);
+    const cardText = getTextContent(cards[0]!);
+    expect(cardText).toContain('Sem conexão com o servidor');
+    expect(cardText).toContain('Criar um grupo precisa de internet. Conecte-se e tente novamente.');
+    expect(cardText).toContain('Verificar conexão');
+    // A tela continua utilizável: Voltar/seções seguem na árvore, o cartão ficou no lugar do aviso offline.
+    expect(getAllText(root)).toContain('Amigos e grupos');
+    expect(getAllText(root)).not.toContain('Ver amigos, convidar pessoas e criar grupos precisa de internet');
+  });
+
+  it('Friends: the offline explanation goes back to the default once the connection returns', async () => {
+    testState.online = false;
+    const root = await renderScreen(<Friends />);
+    const [emailInput] = root.container.queryAll(instance => instance.type === 'TextInput');
+    await act(async () => { emailInput!.props.onChangeText?.('amiga@example.invalid'); await flush(); });
+    await press(root, 'Enviar convite');
+    expect(getAllText(root)).toContain('Enviar um convite de amizade precisa de internet. Conecte-se e tente novamente.');
+
+    // Rede voltou (o OfflineNotice continua com "Verificar conexão"): o cartão some e o aviso volta ao padrão.
+    await act(async () => { setOnline(true); await flush(); });
+    expect(getAllText(root)).not.toContain('Sem conexão com o servidor');
+    expect(getAllText(root)).not.toContain('Enviar um convite de amizade precisa de internet');
+    expect(getAllText(root)).not.toContain('Ver amigos, convidar pessoas e criar grupos precisa de internet');
   });
 
   it('Friends: online keeps inviting and creating groups', async () => {
