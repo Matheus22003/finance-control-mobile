@@ -26,6 +26,11 @@ export type OfflineApi = {
   deleteIncome: (token: string, id: string, expectedUpdatedAt?: string) => Promise<unknown>;
   updateExpense: (token: string, id: string, payload: OfflineCreatePayload, expectedUpdatedAt?: string) => Promise<unknown>;
   updateIncome: (token: string, id: string, payload: OfflineCreatePayload, expectedUpdatedAt?: string) => Promise<unknown>;
+  /**
+   * Reconsulta o servidor depois de uma remoção cuja resposta se perdeu: true somente quando o
+   * lançamento já não existe lá (404). Outra resposta ou falha significa "não confirmado".
+   */
+  confirmDeleteGone?: (token: string, resource: OfflineResource, serverId: string) => Promise<boolean>;
 };
 
 export type OfflineControllerDeps = {
@@ -70,6 +75,17 @@ export const DEFAULT_BACKOFF_MS = [2000, 8000, 30000];
 export const DEFAULT_MAX_RETRIES = 3;
 
 export const CONFLICT_MESSAGE = 'Este lançamento mudou em outro aparelho. Escolha qual versão manter.';
+/**
+ * DELETE sem resposta (rede caída no meio, tempo esgotado ou servidor sem resposta): o servidor
+ * pode ter apagado ou não. A mensagem não afirma que o lançamento continua na lista; a fila
+ * reconsulta o servidor e, se o item já não existir, a remoção é dada como confirmada.
+ */
+export const UNCONFIRMED_DELETE_MESSAGE = 'Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.';
+
+/** Resposta 404 da reconsulta por id: o lançamento já não existe no servidor. */
+export function isResourceGone(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
 
 /** Lê o estado atual que o servidor manda no corpo do 409 STALE_VERSION. */
 function readServerSnapshot(problem: Record<string, unknown> | null): { snapshot: EditableSnapshot; updatedAt?: string } | null {
@@ -103,9 +119,15 @@ class AbandonedError extends Error {
 
 function describeFailure(error: unknown, op: OfflineItem['op']): Failure {
   if (!(error instanceof ApiError)) {
+    // DELETE sem resposta: ambíguo, não dá para afirmar que falhou nem que o item continua na lista.
+    if (op === 'delete') return { kind: 'retryable', message: UNCONFIRMED_DELETE_MESSAGE };
     return { kind: 'retryable', message: 'Sem conexão com o servidor.' };
   }
   if (error.status === 401) return { kind: 'auth', message: 'Sua sessão expirou. Entre novamente.' };
+  // DELETE que ficou sem resposta do servidor também é ambíguo (pode ter apagado).
+  if (op === 'delete' && (error.status === 408 || error.status === 429 || error.status >= 500)) {
+    return { kind: 'retryable', message: UNCONFIRMED_DELETE_MESSAGE };
+  }
   if (error.status === 408) return { kind: 'retryable', message: 'O servidor demorou para responder.' };
   if (error.status === 429) return { kind: 'retryable', message: 'O servidor está ocupado. Tente novamente em instantes.' };
   if (error.status >= 500) return { kind: 'retryable', message: 'O servidor não respondeu corretamente. Tente novamente.' };
@@ -518,6 +540,11 @@ export class OfflineController {
     }
     this.setOnline(online);
     if (!online) return;
+    // Remoções "não sincronizou" por falta de resposta podem ter sido apagadas no servidor (só a
+    // resposta se perdeu): com a rede de volta, reconsulta antes de qualquer novo envio.
+    if (this.queue(userId).items.some(item => item.op === 'delete' && item.status === 'failed' && item.errorKind === 'retryable')) {
+      await this.reconcileUnconfirmedDeletes(userId);
+    }
     for (;;) {
       if (this.disposed || this.activeUserId !== userId) return;
       const now = this.now();
@@ -584,7 +611,13 @@ export class OfflineController {
         const failure = describeFailure(error, item.op);
         const current = Q.findItem(this.queue(userId), id);
         const priorFailures = current?.attempts ?? 0;
-        if (failure.kind === 'auth') {
+        // DELETE sem resposta confirmada é ambíguo: o servidor pode já ter apagado e só a resposta
+        // ter se perdido. Antes de dizer que falhou, reconsulta: se o lançamento não existe mais,
+        // a remoção está feita (sem repetir o DELETE nem criar outra operação).
+        if (item.op === 'delete' && failure.kind === 'retryable' && await this.deleteAlreadyApplied(item)) {
+          this.update(userId, queue => Q.removeItem(queue, id));
+          outcome = 'done';
+        } else if (failure.kind === 'auth') {
           this.update(userId, queue2 => Q.patchItem(queue2, id, { status: 'pending', attempts: priorFailures, error: failure.message }));
           outcome = 'auth';
         } else if (failure.kind === 'retryable') {
@@ -645,6 +678,34 @@ export class OfflineController {
     await this.persist(userId);
     if (outcome === 'done') this.deps.onSynced?.();
     return outcome;
+  }
+
+  /** true só quando o servidor responde que o lançamento já não existe; falha ou 200 = não confirmado. */
+  private async deleteAlreadyApplied(item: OfflineItem): Promise<boolean> {
+    const probe = this.deps.api.confirmDeleteGone;
+    if (!probe || item.op !== 'delete') return false;
+    try {
+      return (await this.deps.authorizedRequest(token => probe(token, item.resource, item.serverId))) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Remoções "não sincronizou" por falta de resposta: se o servidor já não tem o item, a remoção está feita. */
+  private async reconcileUnconfirmedDeletes(userId: string): Promise<void> {
+    const candidates = this.queue(userId).items.filter(item => item.op === 'delete' && item.status === 'failed' && item.errorKind === 'retryable');
+    let changed = false;
+    for (const item of candidates) {
+      if (this.disposed || this.activeUserId !== userId) return;
+      const current = Q.findItem(this.queue(userId), item.id);
+      if (!current || current.status !== 'failed' || current.errorKind !== 'retryable') continue;
+      if (!(await this.deleteAlreadyApplied(current))) continue;
+      this.update(userId, queue => Q.removeItem(queue, item.id));
+      changed = true;
+    }
+    if (!changed) return;
+    await this.persist(userId);
+    this.deps.onSynced?.();
   }
 
   private send(token: string, item: OfflineItem): Promise<unknown> {

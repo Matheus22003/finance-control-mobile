@@ -425,6 +425,84 @@ describe('OfflineProvider', () => {
     expect(textOf(root)).toContain('offline:true');
   });
 
+  it('confirms a lost-response delete through the real API probe: GET by id 404 means removed, 200 means still pending until a later probe', async () => {
+    // Sem apiImpl: o provider usa o api de verdade (core/offline/offline-context.tsx), só o fetch é dublado.
+    const requests: string[] = [];
+    let serverGone = true;
+    const fetchDouble = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      requests.push(`${method} ${String(url).replace(/^https?:\/\/[^/]+/, '')}`);
+      if (method === 'DELETE') throw new TypeError('Network request failed');
+      if (method === 'GET' && /\/(expenses|incomes)\/srv-/.test(String(url))) {
+        if (serverGone) return Response.json({ title: 'Not Found' }, { status: 404 });
+        return Response.json({ id: 'srv-9', description: 'Mercado ficticio', amount: 50, transactionDate: '2026-12-01', category: 'FOOD' }, { status: 200 });
+      }
+      throw new Error('Unexpected request: ' + method + ' ' + String(url));
+    });
+    vi.stubGlobal('fetch', fetchDouble);
+    try {
+      const storage = createMemoryStorage();
+      let online = true;
+      const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+      const checkOnlineImpl = vi.fn(async () => online);
+      try {
+        await act(async () => {
+          root.render(<OfflineProvider storage={storage} checkOnlineImpl={checkOnlineImpl}><Probe /></OfflineProvider>);
+          await flush();
+        });
+
+        // DELETE cuja resposta se perdeu; o servidor apagou. A reconsulta (GET por id) devolve 404.
+        let removal: string | undefined;
+        await act(async () => {
+          removal = await latest!.removeEntry('expense', 'srv-9', { description: 'Mercado ficticio', amount: 50, transactionDate: '2026-12-01' }, '2026-12-01T10:00:00Z');
+          await flush();
+        });
+        expect(removal).toBe('done');
+        expect(latest!.items).toEqual([]);
+        expect(requests).toEqual(['DELETE /api/v1/finance/expenses/srv-9', 'GET /api/v1/finance/expenses/srv-9']);
+        expect(storage.data['user-a']!.items).toEqual([]);
+        expect(textOf(root)).not.toContain('delete:');
+
+        // Outro lançamento: resposta perdida e o servidor ainda tem o item (GET 200). Fica "não
+        // sincronizou" com a mensagem honesta; a fila não some nem dá a remoção por feita.
+        serverGone = false;
+        vi.useFakeTimers();
+        try {
+          await act(async () => {
+            await latest!.removeEntry('income', 'srv-10', { description: 'Freela ficticio', amount: 80, transactionDate: '2026-12-02' });
+            await flush();
+          });
+          expect(latest!.items).toHaveLength(1);
+          await act(async () => { await vi.advanceTimersByTimeAsync(2000); await flush(); });
+          await act(async () => { await vi.advanceTimersByTimeAsync(8000); await flush(); });
+          await act(async () => { await vi.advanceTimersByTimeAsync(30000); await flush(); });
+          const failed = latest!.items[0]!;
+          expect(failed).toMatchObject({ op: 'delete', status: 'failed', errorKind: 'retryable' });
+          expect(failed.error).toBe('Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
+          expect(failed.error).not.toContain('continua na sua lista');
+          const deletesSoFar = requests.filter(entry => entry.startsWith('DELETE')).length;
+
+          // A rede cai e volta; agora a reconsulta (404) confirma a remoção sem novo DELETE.
+          online = false;
+          await act(async () => { await latest!.syncNow(); await flush(); });
+          serverGone = true;
+          online = true;
+          await act(async () => { await latest!.syncNow(); await flush(); });
+          expect(latest!.items).toEqual([]);
+          expect(requests.filter(entry => entry.startsWith('DELETE')).length).toBe(deletesSoFar);
+          expect(requests[requests.length - 1]).toBe('GET /api/v1/finance/incomes/srv-10');
+          expect(storage.data['user-a']!.items).toEqual([]);
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        await act(async () => { root.unmount(); await flush(4); });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('exposes a safe default when used without the provider', async () => {
     const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
     await act(async () => {

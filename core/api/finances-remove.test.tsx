@@ -169,6 +169,11 @@ type Server = {
   expenses: LedgerRow[];
   /** Quando definido, o GET de despesas devolve só as linhas do mês pedido em `from`. */
   monthly: Record<string, LedgerRow[]> | null;
+  /** Orçamento por mês (GET /finance/budgets?month=); sem entrada, devolve o `budget` padrão. */
+  budgets: Record<string, {
+    referenceMonth: string; totalPlanned: number; totalSpent: number; totalRemaining: number;
+    categories: Array<{ category: string; name: string; planned: number; spent: number; remaining: number; usagePercentage: number }>;
+  }> | null;
   deleteGate: ReturnType<typeof createDeferred<Response>> | null;
 };
 
@@ -180,7 +185,7 @@ function rowIdFromUrl(url: string) {
 }
 
 function installServer() {
-  server = { expenses: [firstExpense, secondExpense], monthly: null, deleteGate: null };
+  server = { expenses: [firstExpense, secondExpense], monthly: null, budgets: null, deleteGate: null };
   fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (method === 'DELETE') {
@@ -202,7 +207,10 @@ function installServer() {
       return json(server.monthly[month] ?? []);
     }
     if (String(url).includes('/finance/incomes')) return json([]);
-    if (String(url).includes('/finance/budgets')) return json(budget);
+    if (String(url).includes('/finance/budgets')) {
+      const month = /[?&]month=(\d{4}-\d{2})/.exec(String(url))?.[1] ?? '';
+      return json(server.budgets?.[month] ?? budget);
+    }
     if (String(url).includes('/finance/goals')) return json([]);
     if (String(url).includes('/finance/recurring-transactions')) return json([]);
     if (String(url).includes('/finance/projections/cash-flow')) return json(projection);
@@ -1682,5 +1690,256 @@ describe('finances list with the offline queue', () => {
       await act(async () => { confirm[0]!.props.onPress?.(); await flushMicrotasks(); });
       expect(testState.offline.discard).toHaveBeenCalledWith('update:4');
     });
+  });
+});
+
+describe('b16 physical QA findings: month switch with failing load (E2/E4) and unconfirmed delete (D8)', () => {
+  const current = localMonth();
+  const previous = shiftMonth(current, -1);
+  const currentRows = [
+    { ...firstExpense, transactionDate: `${current}-24`, description: 'QA B16 Dois' },
+    { ...secondExpense, transactionDate: `${current}-23`, description: 'QA B16 Um' },
+  ];
+  const olderRow = { id: 'expense-oito', description: 'QA B16 Oito', amount: 40, transactionDate: `${previous}-24`, category: 'FOOD' };
+
+  function installMonthlyServer() {
+    server.expenses = [];
+    server.monthly = { [current]: [...currentRows], [previous]: [olderRow] };
+    // Orçamento por mês, como o BFF devolve em GET /finance/budgets?month=: cada mês com o seu gasto.
+    server.budgets = {
+      [current]: { ...budget, referenceMonth: current, totalPlanned: 500, totalSpent: 133.45, totalRemaining: 366.55, categories: [{ category: 'FOOD', name: 'Alimentação', planned: 500, spent: 133.45, remaining: 366.55, usagePercentage: 26.69 }] },
+      [previous]: { ...budget, referenceMonth: previous, totalPlanned: 400, totalSpent: 40, totalRemaining: 360, categories: [{ category: 'FOOD', name: 'Alimentação', planned: 400, spent: 40, remaining: 360, usagePercentage: 10 }] },
+    };
+  }
+
+  /** Trecho do cartão "Orçamento mensal" (entre o título e a seção seguinte). */
+  function budgetText(root: Root): string {
+    const text = getAllText(root);
+    return text.split('Orçamento mensal')[1]!.split('Metas financeiras')[0]!;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    testState.accessToken = 'token';
+    testState.refresh.mockReset();
+    testState.alert.mockReset();
+    testState.push.mockReset();
+    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.listeners.clear();
+    testState.offline.removeEntry.mockReset();
+    testState.offline.retry.mockReset();
+    testState.offline.discard.mockReset();
+    testState.offline.resolveConflict.mockReset();
+    installServer();
+    installMonthlyServer();
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** O mês selecionado na tela e o total mostrados no cabeçalho do hero. */
+  function headerOf(root: Root): string {
+    const all = getAllText(root);
+    const start = all.indexOf('Despesas registradas no mês | ');
+    return start < 0 ? '' : all.slice(start, all.indexOf(' | Importar PDF', start));
+  }
+
+  it('E2: switching months while the load fails shows the new month label with an error notice, never the previous month rows or total', async () => {
+    const root = await renderScreen();
+    expect(headerOf(root)).toContain(formatMonth(current));
+    expect(listText(root)).toContain('QA B16 Dois');
+    expect(headerOf(root)).toContain(money(133.45));
+
+    // A rede cai: as leituras do mês anterior passam a falhar, como no modo avião do QA.
+    const baseFetch = fetchMock.getMockImplementation()! as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (((init as RequestInit | undefined)?.method ?? 'GET') === 'GET' && String(url).includes('/finance/')) throw new TypeError('Network request failed');
+      return baseFetch(url, init);
+    });
+
+    await act(async () => {
+      pressedByText(root, '‹').props.onPress?.();
+      await flushMicrotasks();
+    });
+
+    const all = getAllText(root);
+    // O rótulo mudou para o mês novo; a lista e o total do mês anterior não estão na tela.
+    expect(headerOf(root)).toContain(formatMonth(previous));
+    expect(headerOf(root)).toContain('—');
+    expect(headerOf(root)).not.toContain(money(133.45));
+    expect(all).not.toContain('QA B16 Dois');
+    expect(all).not.toContain('QA B16 Um');
+    expect(all).not.toContain('QA B16 Oito');
+    expect(all).not.toContain('Nenhum lançamento neste mês.');
+    expect(listText(root)).toContain('Não foi possível carregar os lançamentos');
+    expect(listText(root)).toContain(`A lista e o total de ${formatMonth(previous)} não puderam ser atualizados agora.`);
+    expect(testState.alert).toHaveBeenCalledWith('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
+
+    // O cartão "Orçamento mensal" também não mostra o gasto do mês anterior (o "terceiro número"
+    // do E4): o orçamento de novembro não veio, então é erro claro, não R$ 40,00 nem R$ 0,00.
+    expect(budgetText(root)).toContain(`Não foi possível atualizar o orçamento de ${formatMonth(previous)} agora.`);
+    expect(budgetText(root)).not.toContain('R$');
+    expect(budgetText(root)).not.toContain('Nenhum orçamento definido');
+    expect(all).not.toContain('R$ 133,45 gastos de R$ 500,00');
+
+    // Fica assim (não "volta sozinho" para a lista antiga) enquanto a rede não voltar.
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); await flushMicrotasks(); });
+    expect(getAllText(root)).not.toContain('QA B16 Oito');
+    expect(headerOf(root)).not.toContain(money(133.45));
+    expect(budgetText(root)).not.toContain('R$');
+
+    // "Tentar de novo" com a rede de volta carrega o mês novo: aí sim lista, total e orçamento dele.
+    fetchMock.mockImplementation(baseFetch);
+    await press(root, 'Tentar carregar os lançamentos de novo');
+    const after = getAllText(root);
+    expect(headerOf(root)).toContain(formatMonth(previous));
+    expect(headerOf(root)).toContain(money(40));
+    expect(listText(root)).toContain('QA B16 Oito');
+    expect(listText(root)).not.toContain('Não foi possível carregar os lançamentos');
+    expect(after).not.toContain('QA B16 Dois');
+    expect(budgetText(root)).toContain('R$ 40,00 gastos de R$ 400,00');
+    expect(budgetText(root)).not.toContain('R$ 133,45');
+  });
+
+  it('E2/E4: when only the budget read fails after a month switch, the card reports the error instead of the previous month spending', async () => {
+    const root = await renderScreen();
+    expect(budgetText(root)).toContain('R$ 133,45 gastos de R$ 500,00');
+    const baseFetch = fetchMock.getMockImplementation()! as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (((init as RequestInit | undefined)?.method ?? 'GET') === 'GET' && String(url).includes('/finance/budgets')) throw new TypeError('Network request failed');
+      return baseFetch(url, init);
+    });
+    await act(async () => {
+      pressedByText(root, '‹').props.onPress?.();
+      await flushMicrotasks();
+    });
+    // Lista e total do mês novo vieram; o orçamento não. O cartão não empresta o de dezembro nem finge "nenhum".
+    expect(headerOf(root)).toContain(formatMonth(previous));
+    expect(headerOf(root)).toContain(money(40));
+    expect(listText(root)).toContain('QA B16 Oito');
+    expect(budgetText(root)).toContain(`Não foi possível atualizar o orçamento de ${formatMonth(previous)} agora.`);
+    expect(budgetText(root)).not.toContain('R$ 133,45');
+    expect(budgetText(root)).not.toContain('R$ 40,00 gastos de R$ 400,00');
+    expect(budgetText(root)).not.toContain('Nenhum orçamento definido');
+  });
+
+  it('E2/E4 variant: a month with nothing to show after a failing load never borrows the other month list', async () => {
+    const root = await renderScreen();
+    const baseFetch = fetchMock.getMockImplementation()! as (url: string, init?: RequestInit) => Promise<Response>;
+    // O mês anterior não tem lançamentos (lista vazia legítima); o mês novo falha.
+    server.monthly = { [current]: [...currentRows], [previous]: [] };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (((init as RequestInit | undefined)?.method ?? 'GET') === 'GET' && String(url).includes('/finance/expenses')) throw new TypeError('Network request failed');
+      return baseFetch(url, init);
+    });
+    await act(async () => {
+      pressedByText(root, '‹').props.onPress?.();
+      await flushMicrotasks();
+    });
+    expect(headerOf(root)).toContain(formatMonth(previous));
+    expect(listText(root)).toContain('Não foi possível carregar os lançamentos');
+    expect(listText(root)).not.toContain('QA B16 Dois');
+    expect(listText(root)).not.toContain('Nenhum lançamento neste mês.');
+    expect(headerOf(root)).not.toContain(money(133.45));
+
+    // Trocou para o mês seguinte enquanto o novo ainda não chegou: indicador de carga, não "nenhum".
+    fetchMock.mockImplementation(baseFetch);
+    await act(async () => {
+      pressedByText(root, '›').props.onPress?.();
+      await flushMicrotasks();
+    });
+    expect(headerOf(root)).toContain(formatMonth(current));
+    expect(listText(root)).toContain('QA B16 Dois');
+    expect(headerOf(root)).toContain(money(133.45));
+  });
+
+  const unconfirmed = (overrides: Partial<Extract<OfflineItem, { op: 'delete' }>> = {}): OfflineItem => pendingDelete({
+    id: 'delete:lost',
+    serverId: 'expense-2',
+    summary: { description: 'QA B16 Um', amount: 10, transactionDate: `${current}-23` },
+    status: 'failed',
+    attempts: 4,
+    errorKind: 'retryable',
+    error: 'Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.',
+    ...overrides,
+  });
+  /** Fluxo real da tela: a remoção entra na fila (para ou enviando) e só depois termina sem confirmação. */
+  async function queueThenLoseResponse(overrides: Partial<Extract<OfflineItem, { op: 'delete' }>> = {}) {
+    await act(async () => {
+      setOffline({ items: [unconfirmed({ status: 'pending', attempts: 0, error: undefined, errorKind: undefined })] });
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      setOffline({ items: [unconfirmed(overrides)] });
+      await flushMicrotasks();
+    });
+  }
+
+  it('D8: a delete whose response was lost does not claim the entry is still in the list; when the queue confirms it is gone, the row leaves list and total', async () => {
+    const root = await renderScreen();
+    expect(getAllText(root)).toContain('QA B16 Um');
+    expect(getAllText(root)).toContain(money(133.45));
+
+    // A fila terminou as tentativas sem confirmação: o servidor pode ter apagado, a resposta se perdeu.
+    await queueThenLoseResponse();
+
+    const text = getAllText(root);
+    expect(testState.alert).toHaveBeenCalledOnce();
+    const [title, message] = testState.alert.mock.calls[0] as [string, string];
+    expect(title).toBe('Não foi possível remover o lançamento');
+    expect(message).toBe('Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
+    expect(message).not.toContain('continua na sua lista');
+    // Selo e Pendências usam o mesmo texto honesto.
+    expect(text).toContain('não sincronizou');
+    expect(text).toContain('Não foi possível confirmar se o lançamento foi removido.');
+    expect(text).not.toContain('O lançamento continua na sua lista');
+
+    // Reconsulta: o servidor já não tem o item (o DELETE chegou e a resposta não). A fila confirma a
+    // remoção removendo o item; a tela relê o mês e a linha some, com o total só com o que restou.
+    server.expenses = server.expenses.filter(item => item.id !== 'expense-2');
+    server.monthly = { [current]: currentRows.filter(item => item.id !== 'expense-2'), [previous]: [olderRow] };
+    await act(async () => {
+      setOffline({ items: [] });
+      await flushMicrotasks();
+    });
+    const after = getAllText(root);
+    expect(after).not.toContain('QA B16 Um');
+    expect(after).not.toContain('não sincronizou');
+    expect(after).not.toContain('Pendências');
+    expect(headerOf(root)).toContain(money(123.45));
+    expect(headerOf(root)).not.toContain(money(133.45));
+    expect(listText(root)).not.toContain('QA B16 Um');
+    // Não foi um "Removido" de 3 s: a remoção foi confirmada pela reconsulta, não por um toque agora.
+    expect(after).not.toContain('Removido');
+    expect(after).toContain('QA B16 Dois');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
+    expect(getAllText(root)).not.toContain('QA B16 Um');
+    expect(getAllText(root)).toContain('QA B16 Dois');
+  });
+
+  it('D8: when the server still has the entry, it stays listed and counted with the honest badge', async () => {
+    const root = await renderScreen();
+    await queueThenLoseResponse();
+    expect(listText(root)).toContain('QA B16 Um | 23/12/2026 · Transporte | não sincronizou | − R$ 10,00');
+    expect(headerOf(root)).toContain(money(133.45));
+    // Nada de "Removido" nem de total descontado: o item continua no servidor e na lista.
+    expect(getAllText(root)).not.toContain('Removido');
+    // Pendências com Tentar de novo / Descartar.
+    expect(pressables(root, 'Tentar de novo: Remover: QA B16 Um')).toHaveLength(1);
+    // Reconsulta que acha o item (a fila segue com ele): a lista continua coerente com o servidor.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
+    expect(listText(root)).toContain('QA B16 Um | 23/12/2026 · Transporte | não sincronizou | − R$ 10,00');
+    expect(headerOf(root)).toContain(money(133.45));
+    // Descartar uma remoção sem confirmação não afirma que o lançamento continua na lista.
+    await press(root, 'Descartar: Remover: QA B16 Um');
+    expect(getAllText(root)).toContain('A remoção deixa de ser tentada. Se o lançamento ainda existir no servidor, ele continua na sua lista.');
+    expect(getAllText(root)).not.toContain('O lançamento continua na sua lista e não será removido.');
   });
 });
