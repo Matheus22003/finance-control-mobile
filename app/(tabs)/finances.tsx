@@ -39,6 +39,7 @@ export default function Finances() {
   const inFlightRemovals = useRef(new Set<string>());
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
+  const loadRef = useRef<() => Promise<void>>(async () => {});
 
   const load = useCallback(async () => {
     const requestId = ++loadRequestId.current;
@@ -63,6 +64,9 @@ export default function Finances() {
     }
     setLoading(false);
   }, [authorizedRequest, selectedMonth]);
+  // Sempre o load do mês selecionado agora: a remoção em andamento não pode terminar chamando a
+  // versão antiga, presa ao mês de quando o toque aconteceu, e pintar outro mês na tela.
+  loadRef.current = load;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useScreenRefresh(load, selectedMonth);
   const expenseTotal = useMemo(() => entries.filter(isExpense).reduce((sum, item) => sum + Number(item.amount), 0), [entries]);
@@ -82,7 +86,7 @@ export default function Finances() {
       await authorizedRequest(token => isExpense(entry) ? deleteExpense(token, entry.id) : deleteIncome(token, entry.id));
       if (!mounted.current) return;
       setEntries(previous => previous.filter(item => item.id !== entry.id));
-      void load();
+      void loadRef.current();
     } catch {
       if (mounted.current) Alert.alert('Não foi possível remover o lançamento', 'O lançamento continua na sua lista. Verifique a conexão e tente novamente.');
     } finally {
