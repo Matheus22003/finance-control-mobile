@@ -966,7 +966,7 @@ describe('offline queue controller', () => {
     expect(c2.items()).toEqual([]);
   });
 
-  it('migrates a legacy non-UUID create key on load, persists it and leaves valid UUID keys untouched', async () => {
+  it('regenerates a legacy non-UUID create key at send time, persists it before the POST, keeps valid UUID keys untouched', async () => {
     const legacyKey = 'mfx7u1k2-a1b2c3d4';
     const validKey = '55555555-5555-4555-8555-555555555555';
     const legacyStorage = createMemoryStorage({
@@ -978,34 +978,98 @@ describe('offline queue controller', () => {
         ],
       },
     });
-    const { controller, server } = makeController({ storage: legacyStorage, online: false });
+    // Antes do envio: a chave legada continua a persistida na carga (nada é migrado ao carregar).
+    const before = makeController({ storage: legacyStorage, online: false });
+    await before.controller.setActiveUser('user-a');
+    await settle();
+    const beforeSend = legacyStorage.data['user-a']!.items.find(item => item.id === 'local:old')!;
+    if (beforeSend.op !== 'create') throw new Error('expected create');
+    expect(beforeSend.idempotencyKey).toBe(legacyKey);
+    expect(before.server.calls).toHaveLength(0);
+
+    // No envio: a chave legada é regenerada e persistida ANTES do POST.
+    const { controller, server, online } = makeController({ storage: legacyStorage, online: false });
+    let persistedAtPost: string | undefined;
+    let validAtPost: string | undefined;
+    let keyAtPost: string | undefined;
+    server.state.nextCreate = vi.fn(async () => {
+      const items = legacyStorage.data['user-a']?.items ?? [];
+      const storedOld = items.find(item => item.id === 'local:old');
+      const storedOk = items.find(item => item.id === 'local:ok');
+      if (storedOld && persistedAtPost === undefined) persistedAtPost = storedOld.op === 'create' ? storedOld.idempotencyKey : undefined;
+      if (storedOk && validAtPost === undefined) validAtPost = storedOk.op === 'create' ? storedOk.idempotencyKey : undefined;
+      if (keyAtPost === undefined) keyAtPost = server.calls[server.calls.length - 1]!.key;
+      return { id: 'srv-old' };
+    });
     await controller.setActiveUser('user-a');
     await settle();
-
-    const migrated = legacyStorage.data['user-a']!.items.find(item => item.id === 'local:old')!;
-    if (migrated.op !== 'create') throw new Error('expected create');
-    expect(migrated.idempotencyKey).toMatch(UUID_V4);
-    expect(migrated.idempotencyKey).not.toBe(legacyKey);
-    const kept = legacyStorage.data['user-a']!.items.find(item => item.id === 'local:ok')!;
-    if (kept.op !== 'create') throw new Error('expected create');
-    expect(kept.idempotencyKey).toBe(validKey);
-    // Já persistido antes de tentar enviar.
-    expect(server.calls).toHaveLength(0);
-
-    // Quando a rede volta, cada um sai com a sua chave: a legada trocada e a válida original.
-    const { controller: c3, server: s3, online } = makeController({ storage: legacyStorage, online: false });
-    await c3.setActiveUser('user-a');
-    await settle();
     online.value = true;
-    await c3.syncNow();
-    expect(s3.calls.filter(call => call.method === 'POST').map(call => call.key)).toEqual([migrated.idempotencyKey, validKey]);
-    expect(c3.items()).toEqual([]);
+    await controller.syncNow();
+
+    // O POST da chave legada saiu com a chave nova, e o disco já tinha essa mesma chave antes do POST.
+    expect(keyAtPost).toMatch(UUID_V4);
+    expect(keyAtPost).not.toBe(legacyKey);
+    expect(persistedAtPost).toBe(keyAtPost);
+    // A chave válida foi preservada (disco e POST usaram exatamente a mesma UUID original).
+    expect(validAtPost).toBe(validKey);
+    expect(server.calls[0]!.key).toBe(keyAtPost);
+    expect(server.calls[1]!.key).toBe(validKey);
+    expect(controller.items()).toEqual([]);
+    expect(legacyStorage.data['user-a']!.items).toEqual([]);
   });
 
-  it('falls back to a valid UUID v4 Idempotency-Key when crypto.randomUUID is unavailable', async () => {
-    vi.stubGlobal('crypto', undefined);
+  it('re-sends a legacy failed item with a new UUID on Tentar de novo, never the old invalid key', async () => {
+    const legacyKey = 'mfx7u1k2-a1b2c3d4';
+    const legacyStorage = createMemoryStorage({
+      'user-a': {
+        version: 1,
+        items: [{ op: 'create', id: 'local:stuck', resource: 'expense', payload, idempotencyKey: legacyKey, status: 'failed', attempts: 4, error: 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.', errorKind: 'terminal', createdAt: '2026-12-24T09:00:00Z' }],
+      },
+    });
+    const { controller, server } = makeController({ storage: legacyStorage });
+    await controller.setActiveUser('user-a');
+    await settle();
+    expect(controller.items()[0]).toMatchObject({ status: 'failed', errorKind: 'terminal' });
+    expect(server.calls).toHaveLength(0);
+    await controller.retry('local:stuck');
+    expect(server.calls).toHaveLength(1);
+    expect(server.calls[0]!.key).toMatch(UUID_V4);
+    expect(server.calls[0]!.key).not.toBe(legacyKey);
+    expect(controller.items()).toEqual([]);
+    expect(legacyStorage.data['user-a']!.items).toEqual([]);
+  });
+
+  it('a legacy failed item refused with 400 again keeps the NEW persisted UUID and the next Tentar de novo reuses it (no loop of new keys)', async () => {
+    const legacyKey = 'mfx7u1k2-a1b2c3d4';
+    const legacyStorage = createMemoryStorage({
+      'user-a': {
+        version: 1,
+        items: [{ op: 'create', id: 'local:stuck', resource: 'income', payload: { description: 'Receita antiga', amount: 30, transactionDate: '2026-12-24' }, idempotencyKey: legacyKey, status: 'failed', attempts: 4, error: 'terminal', errorKind: 'terminal', createdAt: '2026-12-24T09:00:00Z' }],
+      },
+    });
+    const { controller, server } = makeController({ storage: legacyStorage });
+    await controller.setActiveUser('user-a');
+    await settle();
+    server.state.nextCreate = vi.fn().mockRejectedValueOnce(new ApiError('O servidor não aceitou este lançamento.', 400));
+    await controller.retry('local:stuck');
+    const after400 = legacyStorage.data['user-a']!.items[0]!;
+    if (after400.op !== 'create') throw new Error('expected create');
+    expect(after400.status).toBe('failed');
+    expect(after400.idempotencyKey).toMatch(UUID_V4);
+    expect(after400.idempotencyKey).not.toBe(legacyKey);
+    // A chave agora é válida: o próximo Tentar de novo reenvia a MESMA chave (não gera outra).
+    server.state.nextCreate = null;
+    await controller.retry('local:stuck');
+    expect(server.calls).toHaveLength(2);
+    expect(server.calls[1]!.key).toBe(after400.idempotencyKey);
+    expect(controller.items()).toEqual([]);
+  });
+
+  it('takes the Idempotency-Key from expo-crypto (proved by spying the expo-crypto module), never from the local-id generator', async () => {
+    const Crypto = await import('expo-crypto');
+    const spy = vi.spyOn(Crypto, 'randomUUID');
     try {
-      const { controller, server } = makeController();
+      const { controller, server } = makeController({ newId: () => 'mfx7u1k2-a1b2c3d4' });
       await controller.setActiveUser('user-a');
       await settle();
       expect(await controller.submitCreate({ resource: 'expense', payload })).toBe('sent');
@@ -1015,8 +1079,11 @@ describe('offline queue controller', () => {
       expect(first).toMatch(UUID_V4);
       expect(second).toMatch(UUID_V4);
       expect(first).not.toBe(second);
+      // A chave veio do expo-crypto (gerador forte), não de Math.random nem do id local.
+      const returned = spy.mock.results.map(result => result.value as string);
+      expect(returned).toEqual(expect.arrayContaining([first, second]));
     } finally {
-      vi.unstubAllGlobals();
+      spy.mockRestore();
     }
   });
 

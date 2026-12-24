@@ -1,3 +1,5 @@
+import { randomUUID as secureUuid } from 'expo-crypto';
+
 import {
   emptyQueue,
   type OfflineConflict,
@@ -23,13 +25,15 @@ export type ItemPatch = {
   expectedUpdatedAt?: string;
   payload?: OfflineCreatePayload;
   createdAt?: string;
+  /** Troca da chave legada por UUID no momento do envio (só itens `create`). */
+  idempotencyKey?: string;
 };
 
 const STATUSES: OfflineSyncStatus[] = ['pending', 'sending', 'failed'];
 const RESOURCES: OfflineResource[] = ['expense', 'income'];
 const FAILURE_KINDS: OfflineFailureKind[] = ['retryable', 'terminal', 'conflict'];
 
-const PATCH_KEYS = ['status', 'attempts', 'error', 'errorKind', 'nextAttemptAt', 'conflict', 'expectedUpdatedAt', 'payload', 'createdAt'] as const;
+const PATCH_KEYS = ['status', 'attempts', 'error', 'errorKind', 'nextAttemptAt', 'conflict', 'expectedUpdatedAt', 'payload', 'createdAt', 'idempotencyKey'] as const;
 
 function applyPatch(item: OfflineItem, patch: ItemPatch): OfflineItem {
   const next: Record<string, unknown> = { ...item };
@@ -197,18 +201,12 @@ export function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
-function fallbackUuid(): string {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
-    const random = (Math.random() * 16) | 0;
-    const value = char === 'x' ? random : (random & 0x3) | 0x8;
-    return value.toString(16);
-  });
-}
-
-/** UUID v4: crypto.randomUUID quando existe, senão o gerador com Math.random (mesmo formato). */
+/**
+ * UUID v4 forte para ids locais e para o Idempotency-Key: usa o gerador nativo do `expo-crypto`
+ * (mesma dependência que o `secure-session` já usa). Sem queda silenciosa para `Math.random`.
+ */
 export function createUuid(): string {
-  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
-  return cryptoApi?.randomUUID ? cryptoApi.randomUUID() : fallbackUuid();
+  return secureUuid();
 }
 
 /** Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício. */
@@ -219,22 +217,15 @@ export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
 
 /**
  * Item legado com Idempotency-Key fora do formato UUID (gerador antigo do provedor): o
- * finance-service recusa o cabeçalho antes de criar qualquer coisa, então essa chave nunca criou
- * um lançamento e pode ser trocada por uma UUID sem risco de duplicar. Chaves UUID válidas ficam
- * intactas (podem ter criado; repetir com a mesma chave é replay idempotente, não duplica). Se o
- * item já tinha falhado com a chave antiga, volta a ser tentado sozinho com a nova.
+ * finance-service recusa o cabeçalho na conversão antes de criar qualquer coisa, então essa chave
+ * nunca criou um lançamento e pode ser trocada por uma UUID sem risco de duplicar. Chaves UUID
+ * válidas ficam intactas (podem ter criado; repetir com a mesma chave é replay idempotente, não
+ * duplica). A troca acontece no momento do envio (`attempt`), persistida antes do POST: vale para
+ * item pending, failed e para o "Tentar de novo".
  */
-export function migrateLegacyCreateKeys(queue: OfflineQueue): { queue: OfflineQueue; changed: boolean } {
-  let changed = false;
-  const items = queue.items.map(item => {
-    if (item.op !== 'create' || isUuid(item.idempotencyKey)) return item;
-    changed = true;
-    const migrated = { ...item, idempotencyKey: createUuid() };
-    return item.status === 'failed'
-      ? applyPatch(migrated, { status: 'pending', attempts: 0, error: undefined, errorKind: undefined, nextAttemptAt: undefined })
-      : migrated;
-  });
-  return changed ? { queue: { ...queue, items }, changed } : { queue, changed };
+export function migrateLegacyCreateKey(item: OfflineCreateItem, newKey: () => string = createUuid): OfflineCreateItem | null {
+  if (isUuid(item.idempotencyKey)) return null;
+  return { ...item, idempotencyKey: newKey() };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
