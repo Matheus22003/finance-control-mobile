@@ -102,6 +102,11 @@ export default function Login() {
           secureTextEntry
           colors={colors}
         />
+        <Link href="/forgot-password" asChild>
+          <Pressable accessibilityRole="link" accessibilityLabel="Esqueci a senha" style={styles.forgotLink}>
+            <Text style={[styles.forgotLinkText, { color: colors.primary }]}>Esqueci a senha</Text>
+          </Pressable>
+        </Link>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Entrar"
@@ -214,9 +219,10 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     textAlign: 'center',
   },
-  signupPrompt: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: -8 },
-  signupLink: { minHeight: 44, justifyContent: 'center' },
+  signupPrompt: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: -8 },  signupLink: { minHeight: 44, justifyContent: 'center' },
   signupLinkText: { fontFamily: 'Inter_700Bold', fontSize: 13 },
+  forgotLink: { minHeight: 44, alignSelf: 'flex-end', justifyContent: 'center', marginTop: -6 },
+  forgotLinkText: { fontFamily: 'Inter_700Bold', fontSize: 13 },
   modalBackdrop: {
     flex: 1,
     alignItems: 'center',

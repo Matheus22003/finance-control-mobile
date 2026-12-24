@@ -29,6 +29,18 @@ export async function resendMobileConfirmation(email: string): Promise<void> {
   });
 }
 
+/**
+ * Pede o link de redefinição de senha. O servidor responde 202 sempre que o pedido é aceito,
+ * exista ou não a conta; o corpo enviado é só o e-mail, sem senha, token ou id de usuário.
+ * A nova senha é definida na página do Web aberta pelo link do e-mail.
+ */
+export async function requestPasswordRecovery(email: string): Promise<void> {
+  return request<void>('/api/v1/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
 export type MobileLoginInput = {
   email: string;
   password: string;

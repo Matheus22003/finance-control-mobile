@@ -107,6 +107,14 @@ describe('login error modal accessibility and interaction', () => {
     }
   });
 
+  it('offers a discreet password recovery link under the password field', async () => {
+    const root = await renderLogin();
+
+    const link = getByRole(root, 'link', 'Esqueci a senha');
+    expect(link).toBeTruthy();
+    expect(getByText(root, 'Esqueci a senha')).toBeTruthy();
+  });
+
   it('announces invalid credentials accessibly and closes from its action', async () => {
     testState.signIn.mockRejectedValue(new ApiError('Invalid credentials', 401));
     const root = await renderLogin();
