@@ -1,0 +1,171 @@
+import {
+  emptyQueue,
+  type OfflineCreateItem,
+  type OfflineCreatePayload,
+  type OfflineDeleteItem,
+  type OfflineFailureKind,
+  type OfflineItem,
+  type OfflineQueue,
+  type OfflineResource,
+  type OfflineSummary,
+  type OfflineSyncStatus,
+} from './types';
+
+export type ItemPatch = {
+  status?: OfflineSyncStatus;
+  attempts?: number;
+  error?: string;
+  errorKind?: OfflineFailureKind;
+  nextAttemptAt?: string;
+};
+
+const STATUSES: OfflineSyncStatus[] = ['pending', 'sending', 'failed'];
+const RESOURCES: OfflineResource[] = ['expense', 'income'];
+const FAILURE_KINDS: OfflineFailureKind[] = ['retryable', 'terminal'];
+
+const PATCH_KEYS = ['status', 'attempts', 'error', 'errorKind', 'nextAttemptAt'] as const;
+
+function applyPatch(item: OfflineItem, patch: ItemPatch): OfflineItem {
+  const next: Record<string, unknown> = { ...item };
+  for (const key of PATCH_KEYS) {
+    if (!(key in patch)) continue;
+    if (patch[key] === undefined) delete next[key];
+    else next[key] = patch[key];
+  }
+  return next as unknown as OfflineItem;
+}
+
+export function addCreate(
+  queue: OfflineQueue,
+  input: { id: string; resource: OfflineResource; payload: OfflineCreatePayload; idempotencyKey: string; createdAt: string },
+): OfflineQueue {
+  if (queue.items.some(item => item.id === input.id)) return queue;
+  const item: OfflineCreateItem = {
+    op: 'create',
+    id: input.id,
+    resource: input.resource,
+    payload: input.payload,
+    idempotencyKey: input.idempotencyKey,
+    status: 'pending',
+    attempts: 0,
+    createdAt: input.createdAt,
+  };
+  return { ...queue, items: [...queue.items, item] };
+}
+
+/** Fusão: um lançamento criado offline e removido antes de sincronizar não é enviado. */
+export function cancelPendingCreate(queue: OfflineQueue, localId: string): OfflineQueue {
+  const items = queue.items.filter(item => !(item.op === 'create' && item.id === localId));
+  if (items.length === queue.items.length) return queue;
+  return { ...queue, items };
+}
+
+export function findDelete(queue: OfflineQueue, serverId: string): OfflineDeleteItem | undefined {
+  return queue.items.find((item): item is OfflineDeleteItem => item.op === 'delete' && item.serverId === serverId);
+}
+
+/**
+ * Enfileira a remoção de um lançamento que existe no servidor. Toque duplo no mesmo item não
+ * cria outra operação; se a anterior falhou (definitiva), ela não é reaberta por outro toque.
+ */
+export function addDelete(
+  queue: OfflineQueue,
+  input: { id: string; resource: OfflineResource; serverId: string; expectedUpdatedAt?: string; summary: OfflineSummary; createdAt: string },
+): OfflineQueue {
+  if (findDelete(queue, input.serverId)) return queue;
+  const item: OfflineDeleteItem = {
+    op: 'delete',
+    id: input.id,
+    resource: input.resource,
+    serverId: input.serverId,
+    expectedUpdatedAt: input.expectedUpdatedAt,
+    summary: input.summary,
+    status: 'pending',
+    attempts: 0,
+    createdAt: input.createdAt,
+  };
+  return { ...queue, items: [...queue.items, item] };
+}
+
+export function findItem(queue: OfflineQueue, id: string): OfflineItem | undefined {
+  return queue.items.find(item => item.id === id);
+}
+
+export function patchItem(queue: OfflineQueue, id: string, patch: ItemPatch): OfflineQueue {
+  let changed = false;
+  const items = queue.items.map(item => {
+    if (item.id !== id) return item;
+    changed = true;
+    return applyPatch(item, patch);
+  });
+  return changed ? { ...queue, items } : queue;
+}
+
+export function removeItem(queue: OfflineQueue, id: string): OfflineQueue {
+  const items = queue.items.filter(item => item.id !== id);
+  if (items.length === queue.items.length) return queue;
+  return { ...queue, items };
+}
+
+/** "Tentar de novo": volta para a fila como nova rodada, sem espera. */
+export function resetFailed(queue: OfflineQueue, id: string): OfflineQueue {
+  const item = findItem(queue, id);
+  if (!item || item.status !== 'failed') return queue;
+  return patchItem(queue, id, { status: 'pending', attempts: 0, error: undefined, errorKind: undefined, nextAttemptAt: undefined });
+}
+
+/** Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício. */
+export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
+  const items = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
+  return { ...queue, items };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function optionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string';
+}
+
+function isValidItem(value: unknown): value is OfflineItem {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== 'string' || !value.id) return false;
+  if (!RESOURCES.includes(value.resource as OfflineResource)) return false;
+  if (!STATUSES.includes(value.status as OfflineSyncStatus)) return false;
+  if (typeof value.attempts !== 'number' || !Number.isFinite(value.attempts)) return false;
+  if (typeof value.createdAt !== 'string') return false;
+  if (!optionalString(value.error) || !optionalString(value.nextAttemptAt)) return false;
+  if (value.errorKind !== undefined && !FAILURE_KINDS.includes(value.errorKind as OfflineFailureKind)) return false;
+  if (value.op === 'create') {
+    if (typeof value.idempotencyKey !== 'string' || !value.idempotencyKey) return false;
+    const payload = value.payload;
+    if (!isRecord(payload)) return false;
+    if (typeof payload.description !== 'string' || !payload.description) return false;
+    if (typeof payload.amount !== 'number' || !Number.isFinite(payload.amount) || payload.amount <= 0) return false;
+    if (typeof payload.transactionDate !== 'string') return false;
+    if (payload.category !== undefined && typeof payload.category !== 'string') return false;
+    return true;
+  }
+  if (value.op === 'delete') {
+    if (typeof value.serverId !== 'string' || !value.serverId) return false;
+    if (!optionalString(value.expectedUpdatedAt)) return false;
+    const summary = value.summary;
+    if (!isRecord(summary)) return false;
+    if (typeof summary.description !== 'string' || typeof summary.amount !== 'number' || typeof summary.transactionDate !== 'string') return false;
+    return true;
+  }
+  return false;
+}
+
+export function parseQueue(raw: string | null | undefined): OfflineQueue {
+  if (!raw) return emptyQueue();
+  try {
+    const data: unknown = JSON.parse(raw);
+    if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.items)) return emptyQueue();
+    const items = data.items.filter(isValidItem).map(item => ({ ...item }));
+    return normalizeLoadedQueue({ version: 1, items });
+  } catch {
+    return emptyQueue();
+  }
+}

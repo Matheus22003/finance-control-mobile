@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import CreateScreen from '@/app/create';
+import { createExpense, createIncome } from '@/core/api/finance-api';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
+import { OfflineSubmitError } from '@/core/offline/context';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -13,7 +15,26 @@ const testState = vi.hoisted(() => ({
   alert: vi.fn(),
   back: vi.fn(),
   replace: vi.fn(),
+  submitCreate: vi.fn(),
 }));
+
+vi.mock('@/core/offline/context', async () => {
+  const actual = await vi.importActual<typeof import('@/core/offline/context')>('@/core/offline/context');
+  const React = await import('react');
+  return {
+    ...actual,
+    useOffline: () => React.useMemo(() => ({
+      items: [],
+      online: true,
+      hasPending: false,
+      submitCreate: testState.submitCreate,
+      removeEntry: async () => 'done',
+      retry: async () => undefined,
+      discard: async () => undefined,
+      syncNow: async () => undefined,
+    }), []),
+  };
+});
 
 vi.mock('react-native', async () => {
   const React = await import('react');
@@ -126,6 +147,8 @@ describe('new transaction screen', () => {
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.replace.mockReset();
+    testState.submitCreate.mockReset();
+    testState.submitCreate.mockResolvedValue('sent');
   });
 
   afterEach(async () => {
@@ -150,6 +173,10 @@ describe('new transaction screen', () => {
   });
 
   it('starts the date on today in dd/mm/aaaa and lets the person pick another day', async () => {
+    testState.submitCreate.mockImplementation(async (resource: 'expense' | 'income', payload: { description: string; amount: number; transactionDate: string; category?: string }) => {
+      await withAuthorizedAccessToken(testState.accessToken, testState.refresh, token => createExpense(token, payload as Required<typeof payload>, { idempotencyKey: 'uuid-1' }));
+      return 'sent';
+    });
     const fetchMock = stubFetch(() => json(created));
     const root = await renderScreen();
 
@@ -168,6 +195,9 @@ describe('new transaction screen', () => {
     const posts = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST');
     expect(posts).toHaveLength(1);
     expect(JSON.parse(String((posts[0]![1] as RequestInit).body)).transactionDate).toBe('2026-06-20');
+    expect(((posts[0]![1] as RequestInit).headers as Headers).get('Idempotency-Key')).toBe('uuid-1');
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
+    expect(testState.alert).not.toHaveBeenCalled();
   });
 
   it('refuses an impossible date without calling the API', async () => {
@@ -179,6 +209,7 @@ describe('new transaction screen', () => {
     await type(root, 'Data', '31022026');
     await press(root, 'Salvar lançamento');
 
+    expect(testState.submitCreate).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0);
     expect(testState.alert).toHaveBeenCalledWith('Revise a data', 'Informe uma data válida no formato dd/mm/aaaa.');
   });
@@ -192,7 +223,49 @@ describe('new transaction screen', () => {
     await press(root, 'Transporte');
     await press(root, 'Salvar lançamento');
 
-    const posts = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST');
-    expect(JSON.parse(String((posts[0]![1] as RequestInit).body)).category).toBe('TRANSPORT');
+    const [resource, payload] = testState.submitCreate.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(resource).toBe('expense');
+    expect(payload).toMatchObject({ description: 'Ônibus', amount: 10, category: 'TRANSPORT' });
+    expect(payload.transactionDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('submits income without a category and tells the person when the entry was saved on the device only', async () => {
+    testState.submitCreate.mockResolvedValue('queued');
+    const root = await renderScreen();
+
+    await press(root, 'Receita');
+    await type(root, 'Valor', '1500,50');
+    await type(root, 'Descrição', 'Freela ficticio');
+    await press(root, 'Salvar lançamento');
+
+    const [resource, payload] = testState.submitCreate.mock.calls[0]! as [string, Record<string, unknown>];
+    expect(resource).toBe('income');
+    expect(payload).toEqual({ description: 'Freela ficticio', amount: 1500.5, transactionDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+    expect(testState.alert).toHaveBeenCalledWith('Salvo no aparelho', 'Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.');
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
+  });
+
+  it('shows the reason and stays on the form when the server refuses the entry', async () => {
+    testState.submitCreate.mockRejectedValue(new OfflineSubmitError('O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.'));
+    const root = await renderScreen();
+
+    await type(root, 'Valor', '10');
+    await type(root, 'Descrição', 'Mercado');
+    await press(root, 'Salvar lançamento');
+
+    expect(testState.alert).toHaveBeenCalledWith('Não foi possível salvar', 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.');
+    expect(testState.replace).not.toHaveBeenCalled();
+  });
+
+  it('shows a generic message for an unexpected failure', async () => {
+    testState.submitCreate.mockRejectedValue(new Error('boom'));
+    const root = await renderScreen();
+
+    await type(root, 'Valor', '10');
+    await type(root, 'Descrição', 'Mercado');
+    await press(root, 'Salvar lançamento');
+
+    expect(testState.alert).toHaveBeenCalledWith('Não foi possível salvar', 'O lançamento não foi criado. Tente novamente.');
   });
 });

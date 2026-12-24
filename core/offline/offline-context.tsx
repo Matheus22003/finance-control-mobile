@@ -1,0 +1,129 @@
+import { useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
+import { AppState } from 'react-native';
+import * as Network from 'expo-network';
+
+import { createExpense, createIncome, deleteExpense, deleteIncome } from '@/core/api/finance-api';
+import { useAuth } from '@/core/auth/auth-context';
+import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
+
+import { OfflineContext, type OfflineContextValue } from './context';
+import { OfflineController, createMemoryStorage, type OfflineApi, type OfflineStorage } from './controller';
+import { checkOnline } from './network';
+import { createFileOfflineStorage } from './storage';
+import type { OfflineItem } from './types';
+
+const PENDING_SYNC_INTERVAL_MS = 20_000;
+
+const api: OfflineApi = {
+  createExpense: (token, payload, idempotencyKey) =>
+    createExpense(token, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate, category: payload.category ?? 'OTHER' }, { idempotencyKey }),
+  createIncome: (token, payload, idempotencyKey) =>
+    createIncome(token, { description: payload.description, amount: payload.amount, transactionDate: payload.transactionDate }, { idempotencyKey }),
+  deleteExpense: (token, id, expectedUpdatedAt) => deleteExpense(token, id, { expectedUpdatedAt }),
+  deleteIncome: (token, id, expectedUpdatedAt) => deleteIncome(token, id, { expectedUpdatedAt }),
+};
+
+function newId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type ProviderProps = PropsWithChildren<{
+  /** Para testes: substitui o armazenamento em arquivo, a checagem de rede e a API. */
+  storage?: OfflineStorage;
+  checkOnlineImpl?: () => Promise<boolean>;
+  apiImpl?: OfflineApi;
+}>;
+
+/**
+ * Dona da fila offline da conta logada. Carrega a fila da conta ao entrar, sincroniza ao abrir,
+ * ao voltar para o app, quando a rede muda e a cada 20 s enquanto houver pendência.
+ */
+export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }: ProviderProps) {
+  const { user, isRestoring, accessToken, authorizedRequest } = useAuth();
+  const notifyRefreshHint = useNotifyRefreshHint();
+  const userId = !isRestoring && accessToken ? user?.id ?? null : null;
+  const [snapshot, setSnapshot] = useState<{ items: OfflineItem[]; online: boolean }>({ items: [], online: false });
+  const authorizedRef = useRef(authorizedRequest);
+  authorizedRef.current = authorizedRequest;
+  const notifyRef = useRef(notifyRefreshHint);
+  notifyRef.current = notifyRefreshHint;
+  const storageRef = useRef(storage);
+  storageRef.current = storage;
+  const onlineRef = useRef(checkOnlineImpl);
+  onlineRef.current = checkOnlineImpl;
+  const apiRef = useRef(apiImpl);
+  apiRef.current = apiImpl;
+  const controllerRef = useRef<OfflineController | null>(null);
+
+  if (!controllerRef.current) {
+    const resolveStorage = (): OfflineStorage => {
+      if (!storageRef.current) {
+        try {
+          storageRef.current = createFileOfflineStorage();
+        } catch {
+          // Sem o módulo de arquivos: a fila continua valendo em memória enquanto o app estiver aberto.
+          storageRef.current = createMemoryStorage();
+        }
+      }
+      return storageRef.current;
+    };
+    const resolveApi = (): OfflineApi => apiRef.current ?? api;
+    controllerRef.current = new OfflineController({
+      storage: {
+        load: id => resolveStorage().load(id),
+        save: (id, queue) => resolveStorage().save(id, queue),
+      },
+      api: {
+        createExpense: (token, payload, key) => resolveApi().createExpense(token, payload, key),
+        createIncome: (token, payload, key) => resolveApi().createIncome(token, payload, key),
+        deleteExpense: (token, id, expected) => resolveApi().deleteExpense(token, id, expected),
+        deleteIncome: (token, id, expected) => resolveApi().deleteIncome(token, id, expected),
+      },
+      authorizedRequest: operation => authorizedRef.current(operation),
+      checkOnline: () => (onlineRef.current ?? checkOnline)(),
+      onQueueChanged: next => setSnapshot({ items: next.items, online: next.online }),
+      onSynced: () => notifyRef.current(),
+      newId,
+    });
+  }
+  const controller = controllerRef.current;
+
+  useEffect(() => {
+    void controller.setActiveUser(userId);
+  }, [controller, userId]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener?.('change', nextState => {
+      if (nextState === 'active' && controller.activeUser) void controller.syncNow();
+    });
+    const networkSubscription = Network.addNetworkStateListener?.((event: { isConnected?: boolean | null; isInternetReachable?: boolean | null }) => {
+      if ((event.isConnected || event.isInternetReachable) && controller.activeUser) void controller.syncNow();
+    });
+    return () => {
+      subscription?.remove?.();
+      networkSubscription?.remove?.();
+    };
+  }, [controller]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (controller.activeUser && controller.hasPending()) void controller.syncNow();
+    }, PENDING_SYNC_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [controller]);
+
+  useEffect(() => () => controller.dispose(), [controller]);
+
+  const value = useMemo<OfflineContextValue>(() => ({
+    items: snapshot.items,
+    online: snapshot.online,
+    hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
+    submitCreate: (resource, payload) => controller.submitCreate({ resource, payload }),
+    removeEntry: (resource, serverId, summary, expectedUpdatedAt) => controller.removeEntry({ resource, serverId, summary, expectedUpdatedAt }),
+    retry: id => controller.retry(id),
+    discard: id => controller.discard(id),
+    syncNow: () => controller.syncNow(),
+  }), [controller, snapshot.items, snapshot.online]);
+
+  return <OfflineContext.Provider value={value}>{children}</OfflineContext.Provider>;
+}

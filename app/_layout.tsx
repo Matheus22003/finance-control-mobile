@@ -6,6 +6,7 @@ import 'react-native-reanimated';
 
 import { AuthProvider } from '@/core/auth/auth-context';
 import { PushRegistration } from '@/core/notifications/push-registration';
+import { OfflineProvider } from '@/core/offline/offline-context';
 import { RefreshProvider } from '@/core/refresh/refresh-context';
 
 SplashScreen.preventAutoHideAsync();
@@ -25,18 +26,20 @@ export default function RootLayout() {
   return (
     <AuthProvider>
       <RefreshProvider>
-        <PushRegistration />
-        <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="login" />
-          <Stack.Screen name="register" />
-          <Stack.Screen name="(tabs)" />
-          <Stack.Screen name="create" options={{ presentation: 'modal' }} />
-          <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
-          <Stack.Screen name="debt/[id]" />
-          <Stack.Screen name="group/[id]" />
-          <Stack.Screen name="settlement" />
-          <Stack.Screen name="transaction-edit" />
-        </Stack>
+        <OfflineProvider>
+          <PushRegistration />
+          <Stack screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="login" />
+            <Stack.Screen name="register" />
+            <Stack.Screen name="(tabs)" />
+            <Stack.Screen name="create" options={{ presentation: 'modal' }} />
+            <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
+            <Stack.Screen name="debt/[id]" />
+            <Stack.Screen name="group/[id]" />
+            <Stack.Screen name="settlement" />
+            <Stack.Screen name="transaction-edit" />
+          </Stack>
+        </OfflineProvider>
       </RefreshProvider>
     </AuthProvider>
   );
