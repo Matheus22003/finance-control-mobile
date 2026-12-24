@@ -656,6 +656,44 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
   });
 
+  it('brings the item back in place with the total restored and one named notice when the queue call itself rejects before registering anything', async () => {
+    let reject!: (error: Error) => void;
+    testState.offline.removeEntry.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    const root = await renderScreen();
+    const names = ['Mercado ficticio', 'Onibus ficticio'];
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
+
+    await pressRemoveAt(root, 0);
+    // O toque já tira a linha e o valor do total, sem esperar a fila responder.
+    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+    expect(textOfListWithout(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
+    expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
+
+    // A promessa da fila rejeita (nada foi registrado na fila): o item volta na posição original,
+    // o total é restaurado e o aviso sai uma única vez, nomeando o lançamento.
+    await act(async () => {
+      reject(new Error('fila indisponível'));
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(10);
+      await flushMicrotasks();
+    });
+    expect(transactionNamesInOrder(root, names)).toEqual(names);
+    expect(getAllText(root)).toContain('Despesas registradas no mês | R$ 133,45');
+    expect(getAllText(root)).not.toContain('Despesas registradas no mês | R$ 10,00');
+    expect(testState.alert).toHaveBeenCalledOnce();
+    expect(testState.alert).toHaveBeenCalledWith(
+      'Não foi possível remover o lançamento',
+      'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.',
+    );
+    // Sem selo de falha e com o botão normal de volta: a fila não registrou nada, então o item volta limpo.
+    expect(textOfListWithout(root)).not.toContain('não sincronizou');
+    expect(getAllText(root)).not.toContain('Pendências');
+    const back = pressables(root, 'Remover Mercado ficticio')[0]!;
+    expect(back.props.disabled).toBeUndefined();
+    expect(back.props.accessibilityState).toBeUndefined();
+  });
+
   describe('switching months while a removal is in flight', () => {
     const current = localMonth();
     const previous = shiftMonth(current, -1);
