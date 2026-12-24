@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -24,12 +24,17 @@ const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;
 type ConflictTarget = { itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict };
 /**
- * Depois que o servidor confirma a remoção, a linha tocada ainda ocupa o lugar por este tempo,
- * como um espaço inerte "Removido", antes de a lista refletir a saída. É o que impede os toques
- * em rajada (cerca de 0,5 s entre eles) de caírem no "Remover" do vizinho que sobe, quando o
- * servidor responde rápido. Cobre a rajada inteira com folga: último toque por volta de 2 a 2,5 s.
+ * Janela invisível de proteção do "Remover": depois de um toque aceito, por este tempo novo
+ * toque em "Remover" de QUALQUER linha é ignorado em silêncio. O item tocado sai da lista no
+ * mesmo quadro, então o vizinho sobe para o mesmo pixel; sem a janela, o segundo toque da
+ * rajada (≈0,5 s entre eles, último por volta de 2,0–2,5 s) apagaria o lançamento errado
+ * quando o servidor responde rápido. 3 s cobre a rajada de cinco toques com folga e é contado
+ * no relógio do aparelho, não na resposta do servidor. A guarda é por ref: nenhum estado
+ * visual muda, os outros botões continuam parecendo normais e habilitados, e outras ações
+ * (mês, Editar, Importar PDF) nunca são engolidas. Passado o tempo, o próximo item volta a
+ * ser removível normalmente.
  */
-const SETTLE_CONFIRMED_REMOVAL_MS = 3000;
+const REMOVE_GUARD_MS = 3000;
 
 export default function Finances() {
   const colors = palette[useColorScheme() ?? 'light'];
@@ -63,26 +68,19 @@ export default function Finances() {
   const [loadErrorMonth, setLoadErrorMonth] = useState<string | null>(null);
   const entriesMonth = useRef(selectedMonth);
   const [saving, setSaving] = useState(false);
-  // Só existe uma remoção em andamento por vez (trava global): o item tocado continua no lugar,
-  // esmaecido com o selo "Removendo…", e a lista não reflui nem o total muda. A trava vale também
-  // enquanto a fila ainda segura uma remoção (aguardando sincronizar / enviando) e enquanto a
-  // linha confirmada ocupa o lugar como espaço inerte.
-  const [removingIds, setRemovingIds] = useState<ReadonlySet<string>>(() => new Set());
-  // Confirmada a remoção, a linha sai da lista ativa e do total, mas continua em `entries` (ou no
-  // instantâneo, se era criação local) até a janela acabar. Enquanto isso o id fica aqui: a linha
-  // é desenhada na MESMA posição como espaço inerte "Removido", sem botão, e a trava global
-  // segue valendo. A reconsulta depois do DELETE já traz o servidor sem o item; o load recoloca a
-  // linha em espera no lugar dela para ela não sumir antes da hora.
-  const [settlingIds, setSettlingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const settlingSnapshots = useRef(new Map<string, { row: FinanceRow; index: number; local: boolean }>());
-  const inFlightRemovals = useRef(new Set<string>());
-  const settlingTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const selectedMonthRef = useRef(selectedMonth);
-  selectedMonthRef.current = selectedMonth;
-  const settledMonthRef = useRef(selectedMonth);
+  // Saída otimista: ids que saíram da lista e do total no toque e ainda não voltaram. O envio
+  // é o de sempre (offline.removeEntry -> fila -> DELETE); o estado existe só para o render.
+  const [optimisticIds, setOptimisticIds] = useState<ReadonlySet<string>>(() => new Set());
+  const optimisticRef = useRef<ReadonlySet<string>>(new Set());
+  // Acompanhamento da fila: remoções que a fila assumiu ("queued"), remoções otimistas já
+  // vistas como pending/sending e todo delete vivo (pending/sending) visto na fila.
+  const queuedOptimisticRef = useRef(new Set<string>());
+  const seenOptimisticAliveRef = useRef(new Set<string>());
+  const aliveDeletesRef = useRef(new Set<string>());
+  // Guarda invisível da rajada: instante (relógio do aparelho) em que a janela do último toque
+  // aceito termina. É só ref: nenhum botão muda de aparência, rótulo ou estado.
+  const guardUntilRef = useRef<number | null>(null);
   const announcedFailures = useRef<Set<string> | null>(null);
-  /** Remoções já vistas na fila: se o item some sem ter falhado, a remoção foi confirmada. */
-  const trackedDeletes = useRef(new Map<string, { status: OfflineItem['status']; row: FinanceRow; index: number }>());
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
   const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
   const itemsRef = useRef(offline.items);
@@ -102,18 +100,9 @@ export default function Finances() {
     if (!mounted.current || requestId !== loadRequestId.current) return;
     const [transactions, budgetResult, goalsResult, recurringResult, projectionResult] = results;
     if (transactions.status === 'fulfilled') {
-      // Linhas ainda na janela do "Removido" continuam em `entries` na posição original, mesmo que
-      // o servidor já não as devolva (a remoção foi confirmada e o espaço inerte precisa ficar).
+      // A cópia local do servidor é substituída pela resposta (o otimismo dos toques é à parte, no render).
       entriesMonth.current = selectedMonth;
-      setEntries(previous => {
-        if (!settlingTimers.current.size) return transactions.value;
-        const next = [...transactions.value];
-        previous.forEach((item, index) => {
-          if (!settlingTimers.current.has(item.id) || next.some(other => other.id === item.id)) return;
-          next.splice(Math.min(index, next.length), 0, item);
-        });
-        return next;
-      });
+      setEntries(transactions.value);
       setLoadErrorMonth(null);
     } else if (entriesMonth.current !== selectedMonth) {
       // As linhas em tela são de outro mês (ou não há linhas): sem a lista do mês selecionado, elas
@@ -145,20 +134,10 @@ export default function Finances() {
     setLoading(false);
   }, [authorizedRequest, selectedMonth]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => () => {
-    const timers = settlingTimers.current;
-    timers.forEach(timer => clearTimeout(timer));
-    timers.clear();
-    settlingSnapshots.current.clear();
-    inFlightRemovals.current.clear();
-  }, []);
   useScreenRefresh(load, selectedMonth);
-  // A lista é desenhada a partir de `entries` + fila, na ordem de sempre: a linha confirmada
-  // continua no lugar como espaço inerte "Removido" até a janela acabar. A remoção que a fila
-  // ainda está segurando mantém o lançamento no lugar, com selo, e contando no total.
-  // As linhas do servidor só valem para o mês a que pertencem: enquanto o mês selecionado não foi
-  // carregado (ou a carga falhou), a lista não desenha `entries` de outro mês; criações locais da
-  // fila do próprio mês continuam aparecendo porque vêm de `offline.items`.
+  // As linhas do mês vêm de `entries` + fila: remoção pendente/enviando já não desenha a linha
+  // (ela só vive em Pendências); a que falhou volta com o selo. As linhas do servidor só valem
+  // para o mês a que pertencem; criações locais do mês continuam vindo de `offline.items`.
   const monthReady = entriesMonth.current === selectedMonth;
   const loadError = loadErrorMonth === selectedMonth;
   const budgetReady = budgetMonth.current === selectedMonth;
@@ -177,42 +156,17 @@ export default function Finances() {
     () => buildFinanceRows(monthReady ? entries : [], offline.items, selectedMonth),
     [monthReady, entries, offline.items, selectedMonth],
   );
-  const rowsRef = useRef(rows);
-  rowsRef.current = rows;
-  // O espaço inerte só aparece no mês da própria linha; e trocar de mês encerra na hora o que
-  // estiver pendente, porque a lista do outro mês já foi relida do servidor sem o item removido.
-  useEffect(() => {
-    if (settledMonthRef.current === selectedMonth) return;
-    settledMonthRef.current = selectedMonth;
-    finishSettledLines();
-  }, [selectedMonth]);
-  const displayRows = useMemo<FinanceRow[]>(() => {
-    const active = rows.map(row => (settlingIds.has(row.id) ? { ...row, item: undefined, badge: undefined, settled: true } : row));
-    if (!settlingIds.size) return active;
-    // Linhas confirmadas ainda na janela do "Removido": as que estão em `rows` (o servidor ainda
-    // devolve o item em `entries`, ou a criação local foi cancelada mas segue na fila até o
-    // próximo passo) são desenhadas como espaço inerte no lugar original; as que já sumiram da
-    // lista (criação local cancelada, ou reconsulta que não traz mais o item) entram pelo
-    // instantâneo salvo na posição original.
-    const present = new Set(active.map(row => row.id));
-    const missing: Array<{ row: FinanceRow; index: number }> = [];
-    settlingIds.forEach(id => {
-      if (present.has(id)) return;
-      const snapshot = settlingSnapshots.current.get(id);
-      if (snapshot) missing.push(snapshot);
-    });
-    if (!missing.length) return active;
-    const next = [...active];
-    missing.sort((a, b) => a.index - b.index).forEach(snapshot => next.splice(Math.min(snapshot.index, next.length), 0, snapshot.row));
-    return next;
-  }, [rows, settlingIds]);
-  // O total acompanha o que está ativo: a remoção aguardando/enviando ainda conta; o valor só sai
-  // quando a linha vira "Removido". Sem a lista do mês selecionado o total não é conhecido (—).
-  const expenseTotal = useMemo(() => sumExpenses(displayRows.filter(row => !row.settled)), [displayRows]);
+  // Lista visível: as linhas do mês menos as que saíram em otimismo no toque (e só voltam se o
+  // envio falhar). Sem selo "Removendo…", sem linha "Removido", sem espaço reservado e sem
+  // disabled/opacity em nenhum botão.
+  const displayRows = useMemo<FinanceRow[]>(
+    () => rows.filter(row => !optimisticIds.has(row.id)),
+    [rows, optimisticIds],
+  );
+  // O total acompanha exatamente o que está visível: cai no toque pelo valor da linha e é
+  // restaurado se a remoção falhar.
+  const expenseTotal = useMemo(() => sumExpenses(displayRows), [displayRows]);
   const totalKnown = monthReady && !loadError;
-  // Remoção que a fila ainda está segurando (sem conexão ou em reenvio): a trava global vale para ela.
-  const removalQueued = offline.items.some(item => item.op === 'delete' && (item.status === 'pending' || item.status === 'sending'));
-  const busy = removingIds.size > 0 || settlingIds.size > 0 || removalQueued;
 
   // Avisa uma vez quando uma operação da fila termina em "não sincronizou". O que já estava
   // falhando quando a tela abriu não dispara aviso de novo: fica nas Pendências e no selo.
@@ -236,11 +190,13 @@ export default function Finances() {
     if (!fresh.length) return;
     for (const item of fresh) announcedFailures.current.add(failureKey(item));
     const first = fresh[0]!;
+    // O aviso nomeia o lançamento quando a falha é de remoção (o texto fixo da fila não traz o nome).
+    const reason = first.error ?? (first.op === 'delete'
+      ? 'A remoção ainda não foi confirmada. Verifique a conexão: o app atualiza a lista sozinho.'
+      : 'A operação continua guardada neste aparelho. Verifique a conexão e tente novamente.');
     Alert.alert(
       first.op === 'delete' ? 'Não foi possível remover o lançamento' : first.op === 'update' ? 'Não foi possível salvar a alteração' : 'Não foi possível sincronizar o lançamento',
-      first.error ?? (first.op === 'delete'
-        ? 'A remoção ainda não foi confirmada. Verifique a conexão: o app atualiza a lista sozinho.'
-        : 'A operação continua guardada neste aparelho. Verifique a conexão e tente novamente.'),
+      first.op === 'delete' ? `${first.summary.description}: ${reason}` : reason,
     );
   }, [offline.items, conflictTarget]);
   // Remoção que ficou "não sincronizou" sem confirmação (resposta perdida): a fila reconsulta o
@@ -275,99 +231,126 @@ export default function Finances() {
     void load();
   }
 
-  // Remoção que estava na fila e sumiu sem falhar foi confirmada pelo servidor (ou a criação local
-  // foi cancelada): a linha vira o espaço inerte "Removido" no lugar original por 3 s. Roda como
-  // layout effect para a linha nunca ficar um quadro ativa de novo entre a saída da fila e o selo.
-  useLayoutEffect(() => {
-    const previous = trackedDeletes.current;
-    const current = new Map<string, { status: OfflineItem['status']; row: FinanceRow; index: number }>();
-    for (const item of offline.items) {
-      if (item.op !== 'delete') continue;
-      const seen = previous.get(item.id);
-      const index = seen ? seen.index : rowsRef.current.findIndex(candidate => candidate.key === `server:${item.serverId}`);
-      current.set(item.id, { status: item.status, row: seen?.row ?? rowsRef.current[index], index });
-    }
-    trackedDeletes.current = current;
-    for (const [id, seen] of previous) {
-      if (current.has(id)) continue;
-      // O que falhou e foi descartado (ou resolvido ficando com o servidor) não foi removido.
-      if (seen.status !== 'pending' && seen.status !== 'sending') continue;
-      if (seen.row) startSettling(seen.row, seen.index);
-    }
-  }, [offline.items]);
-
-  function startSettling(row: FinanceRow, at?: number) {
-    if (settlingTimers.current.has(row.id) || !mounted.current) return;
-    // O espaço inerte só aparece no mês da própria linha: se a pessoa já está vendo outro mês, a
-    // linha sai na hora daquele mês e nada reflui na lista que está na tela.
-    if (row.entry.transactionDate.slice(0, 7) !== selectedMonthRef.current) {
-      setEntries(previous => (previous.some(item => item.id === row.id) ? previous.filter(item => item.id !== row.id) : previous));
-      return;
-    }
-    const found = rowsRef.current.findIndex(item => item.key === row.key);
-    const index = at !== undefined && at >= 0 ? at : found < 0 ? rowsRef.current.length : found;
-    settlingSnapshots.current.set(row.id, {
-      row: { ...row, item: undefined, badge: undefined, settled: true },
-      index,
-      local: row.local,
-    });
-    settlingTimers.current.set(row.id, setTimeout(() => endSettling(row.id), SETTLE_CONFIRMED_REMOVAL_MS));
-    setSettlingIds(previous => new Set(previous).add(row.id));
+  function applyOptimistic(next: Set<string>) {
+    optimisticRef.current = next;
+    setOptimisticIds(next);
   }
-  function endSettling(id: string) {
-    settlingTimers.current.delete(id);
-    settlingSnapshots.current.delete(id);
-    if (!mounted.current) return;
-    setSettlingIds(previous => { if (!previous.has(id)) return previous; const next = new Set(previous); next.delete(id); return next; });
+  function forgetOptimistic(id: string) {
+    queuedOptimisticRef.current.delete(id);
+    seenOptimisticAliveRef.current.delete(id);
+    if (!optimisticRef.current.has(id)) return;
+    const next = new Set(optimisticRef.current);
+    next.delete(id);
+    applyOptimistic(next);
+  }
+  /** Remoção confirmada (servidor, 404 ou criação local cancelada): a linha sai também da cópia local do servidor. */
+  function finishConfirmed(id: string) {
+    aliveDeletesRef.current.delete(id);
     setEntries(previous => (previous.some(item => item.id === id) ? previous.filter(item => item.id !== id) : previous));
+    forgetOptimistic(id);
   }
-  function finishSettledLines() {
-    const timers = settlingTimers.current;
-    if (!timers.size) return;
-    const ids = new Set(timers.keys());
-    timers.forEach(timer => clearTimeout(timer));
-    timers.clear();
-    settlingSnapshots.current.clear();
-    if (!mounted.current) return;
-    setEntries(previous => previous.filter(item => !ids.has(item.id)));
-    setSettlingIds(new Set());
-  }
-  async function removeEntry(row: FinanceRow) {
-    // Trava global: enquanto qualquer remoção está em andamento (a do toque, a que a fila ainda
-    // está segurando ou a linha confirmada que ainda ocupa o lugar como espaço inerte), nenhum
-    // "Remover" de nenhum item dispara outra remoção — nem o de uma criação local. O item tocado
-    // não sai da lista antes da confirmação, então a lista não reflui e o total não muda antes da hora.
-    if (inFlightRemovals.current.size > 0) return;
-    if (settlingTimers.current.size > 0) return;
-    if (offline.items.some(item => item.op === 'delete' && item.status !== 'failed')) return;
+  // Vigia da fila: remoção que a fila confirmou (o delete some) tira a linha da cópia local do
+  // servidor; remoção que falhou (servidor recusou, sem resposta ou conflito) devolve a linha. A
+  // posição original vem da própria origem (`entries` na ordem do servidor; criação local na do
+  // view), então o item reaparece exatamente onde estava.
+  useEffect(() => {
+    const deletes = new Map<string, OfflineItem & { op: 'delete' }>();
+    for (const item of offline.items) if (item.op === 'delete') deletes.set(item.serverId, item);
+    const confirmed: string[] = [];
+    // Toda remoção viva já vista na fila (inclusive as que nasceram fora da tela, como o
+    // "Tentar de novo" das Pendências): se sumir da fila sem estar failed, foi confirmada.
+    for (const [id, item] of deletes) {
+      if (item.status !== 'pending' && item.status !== 'sending') continue;
+      aliveDeletesRef.current.add(id);
+      if (optimisticRef.current.has(id)) seenOptimisticAliveRef.current.add(id);
+    }
+    for (const id of [...aliveDeletesRef.current]) {
+      const current = deletes.get(id);
+      if (current && (current.status === 'pending' || current.status === 'sending')) continue;
+      aliveDeletesRef.current.delete(id);
+      if (!current) confirmed.push(id);
+    }
+    let changed = false;
+    const next = new Set(optimisticRef.current);
+    for (const id of [...next]) {
+      const current = deletes.get(id);
+      if (current) {
+        if (current.status === 'failed') {
+          // Falhou: volta para a lista, com o selo de falha/conflito que o view já monta.
+          next.delete(id);
+          queuedOptimisticRef.current.delete(id);
+          seenOptimisticAliveRef.current.delete(id);
+          changed = true;
+        }
+        continue;
+      }
+      if (queuedOptimisticRef.current.has(id) || seenOptimisticAliveRef.current.has(id)) {
+        // A fila assumiu e o delete sumiu: confirmado.
+        confirmed.push(id);
+        next.delete(id);
+        queuedOptimisticRef.current.delete(id);
+        seenOptimisticAliveRef.current.delete(id);
+        changed = true;
+      }
+      // Sem registro na fila ainda: o removeEntry acabou de ser chamado; a linha segue escondida.
+    }
+    if (confirmed.length) {
+      const gone = new Set(confirmed);
+      setEntries(previous => (previous.some(item => gone.has(item.id)) ? previous.filter(item => !gone.has(item.id)) : previous));
+    }
+    if (changed) applyOptimistic(next);
+  }, [offline.items]);
+  function removeEntry(row: FinanceRow) {
+    const now = Date.now();
+    // Guarda invisível: dentro da janela aberta pelo último toque aceito, qualquer toque em
+    // "Remover" (de qualquer linha) é ignorado em silêncio. O vizinho que subiu para o mesmo
+    // pixel não dispara DELETE; nenhum botão muda de aparência ou de estado.
+    if (guardUntilRef.current !== null && now < guardUntilRef.current) return;
+    if (optimisticRef.current.has(row.id)) return;
+    guardUntilRef.current = now + REMOVE_GUARD_MS;
     const { entry, resource } = row;
     const id = row.id;
-    inFlightRemovals.current.add(id);
-    setRemovingIds(new Set([id]));
-    let result: Awaited<ReturnType<typeof offline.removeEntry>> | undefined;
-    try {
-      result = await offline.removeEntry(
-        resource,
-        entry.id,
-        { description: entry.description, amount: Number(entry.amount), transactionDate: entry.transactionDate },
-        isExpense(entry) ? entry.updatedAt : undefined,
-      );
-    } catch {
-      result = undefined;
-    } finally {
-      inFlightRemovals.current.delete(id);
-    }
-    if (!mounted.current) return;
-    setRemovingIds(previous => {
-      if (!previous.has(id)) return previous;
-      const next = new Set(previous);
-      next.delete(id);
-      return next;
-    });
-    // 'done' (servidor confirmou ou 404) e 'cancelled' (criação local cancelada) são confirmações;
-    // 'queued' segue na fila e é confirmado quando o item some dela; 'failed' volta para a lista.
-    if (result === 'done' || result === 'cancelled') startSettling(row);
+    // Saída imediata: a linha some e o total cai neste mesmo quadro; o envio é o de sempre.
+    applyOptimistic(new Set(optimisticRef.current).add(id));
+    void (async () => {
+      let result: Awaited<ReturnType<typeof offline.removeEntry>> | undefined;
+      try {
+        result = await offline.removeEntry(
+          resource,
+          entry.id,
+          { description: entry.description, amount: Number(entry.amount), transactionDate: entry.transactionDate },
+          isExpense(entry) ? entry.updatedAt : undefined,
+        );
+      } catch {
+        result = undefined;
+      }
+      if (!mounted.current) return;
+      if (result === 'done' || result === 'cancelled') {
+        finishConfirmed(id);
+        return;
+      }
+      if (result === 'queued') {
+        // Criação local que já estava sendo enviada: a fila não consegue mais cancelar; ela volta
+        // para a lista com o estado em que está. Remoção de item do servidor segue na fila: o
+        // vigia acima confirma ou devolve quando o estado mudar.
+        if (row.local) forgetOptimistic(id);
+        else if (optimisticRef.current.has(id)) queuedOptimisticRef.current.add(id);
+        return;
+      }
+      // 'failed' (ou exceção da fila): o item volta na posição original; o aviso único sai do
+      // estado da fila (failed) ou, se a fila nem chegou a registrar, daqui. A checagem do
+      // catch espera o próximo tick para não duplicar o aviso quando a fila chega a registrar a falha.
+      forgetOptimistic(id);
+      if (result === undefined) {
+        setTimeout(() => {
+          if (!mounted.current) return;
+          if (itemsRef.current.some(item => item.op === 'delete' && item.serverId === id && item.status === 'failed')) return;
+          Alert.alert('Não foi possível remover o lançamento', `${entry.description}: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.`);
+        }, 0);
+      }
+    })();
   }
+
   async function saveBudget() { const amount = Number(budgetAmount.replace(/\./g, '').replace(',', '.')); if (!amount || amount < 0) return Alert.alert('Valor inválido', 'Informe um limite maior ou igual a zero.'); setSaving(true); try { await authorizedRequest(token => setBudget(token, budgetCategory, amount, selectedMonth)); setBudgetAmount(''); await load(); } catch { Alert.alert('Não foi possível salvar o orçamento', 'Tente novamente.'); } finally { setSaving(false); } }
   async function saveGoal() { const amount = Number(goalAmount.replace(/\./g, '').replace(',', '.')); if (!goalName.trim() || !amount || amount <= 0) return Alert.alert('Meta incompleta', 'Informe nome e valor da meta.'); setSaving(true); try { const targetDate = `${new Date().getFullYear() + 1}-12-31`; await authorizedRequest(token => createGoal(token, { name: goalName.trim(), targetAmount: amount, currentAmount: 0, targetDate })); setGoalName(''); setGoalAmount(''); await load(); } catch { Alert.alert('Não foi possível criar a meta', 'Tente novamente.'); } finally { setSaving(false); } }
   async function saveRecurring() { const amount = Number(recurringAmount.replace(/\./g, '').replace(',', '.')); if (!recurringDescription.trim() || !amount || amount <= 0) return Alert.alert('Recorrência incompleta', 'Informe descrição e valor.'); setSaving(true); try { await authorizedRequest(token => createRecurring(token, { kind: 'EXPENSE', description: recurringDescription.trim(), amount, category: 'OTHER', frequency: 'MONTHLY', startDate: `${selectedMonth}-01`, endDate: null })); setRecurringDescription(''); setRecurringAmount(''); await load(); } catch { Alert.alert('Não foi possível criar a recorrência', 'Tente novamente.'); } finally { setSaving(false); } }
@@ -379,19 +362,28 @@ export default function Finances() {
 
   return <Screen refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <Brand /><View><Text style={[s.title, { color: colors.text }]}>Planejamento</Text><Text style={[s.muted, { color: colors.textMuted }]}>Orçamento, metas e futuro financeiro em um só lugar.</Text></View>
-    {offline.items.length > 0 ? <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-      <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({offline.items.length})</Text>
-      <Text style={[s.muted, { color: colors.textMuted }]}>{offline.online ? 'Estes lançamentos serão enviados ao servidor em instantes.' : 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.'}</Text>
-      {offline.items.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
-        <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
-        {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}
-        {conflicted ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Resolver conflito: ${pendingTitle(item)}`} onPress={() => setConflictTarget({ itemId: item.id, operation: item.op === 'delete' ? 'remove' : 'edit', conflict: item.conflict! })} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Resolver conflito</Text></Pressable></View> : failed ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Tentar de novo: ${pendingTitle(item)}`} onPress={() => void offline.retry(item.id)} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`Descartar: ${pendingTitle(item)}`} onPress={() => setDiscardTarget(item)} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.surface }]}><Text style={[s.pendingButtonText, { color: colors.text }]}>Descartar</Text></Pressable></View> : null}
-      </View>; })}
-    </View> : null}
     <View style={[s.hero, { backgroundColor: colors.primary }]}><Text style={[s.heroLabel, { color: colors.onPrimary }]}>Despesas registradas no mês</Text><Text style={[s.heroValue, { color: colors.onPrimary }]}>{totalKnown ? money(expenseTotal) : '—'}</Text><View style={s.monthRow}><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, -1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>‹</Text></Pressable><Text style={[s.monthLabel, { color: colors.onPrimary }]}>{formatMonth(selectedMonth)}</Text><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, 1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>›</Text></Pressable></View></View>
     <Pressable accessibilityRole="button" onPress={() => router.push('/import-pdf')} style={[s.cta, { backgroundColor: colors.primarySoft }]}><Text style={[s.ctaText, { color: colors.text }]}>Importar PDF</Text></Pressable>
-    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{loadError ? <View style={s.loadError}><Text accessibilityRole="alert" style={[s.name, { color: colors.text }]}>Não foi possível carregar os lançamentos</Text><Text style={[s.muted, { color: colors.textMuted }]}>A lista e o total de {formatMonth(selectedMonth)} não puderam ser atualizados agora. Verifique a conexão e tente de novo.</Text><Pressable accessibilityRole="button" accessibilityLabel="Tentar carregar os lançamentos de novo" onPress={() => { setLoading(true); void load(); }} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable></View> : displayRows.length ? displayRows.map(row => { const entry = row.entry; const expense = row.resource === 'expense'; const settled = row.settled === true; const failed = !settled && row.badge?.status === 'failed'; const tapped = !settled && removingIds.has(row.id); const badge = tapped ? { status: 'sending' as const, label: 'Removendo…' } : row.badge; const dimmed = tapped || (row.item?.op === 'delete' && row.item.status === 'sending'); if (settled) return <View key={row.key} style={[s.budgetRow, s.settledRow]}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.textMuted }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text><View style={[s.badge, s.badgeInline, { borderColor: colors.border, backgroundColor: colors.surfaceMuted }]}><Text style={[s.badgeText, { color: colors.textMuted }]}>Removido</Text></View></View><Text style={[s.amount, { color: colors.textMuted }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text></View>; const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending')); const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending'); return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: dimmed ? colors.textMuted : colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: dimmed ? colors.textMuted : expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={tapped ? `Removendo ${entry.description}` : `Remover ${entry.description}`} accessibilityState={{ disabled: busy }} disabled={busy} hitSlop={8} onPress={() => void removeEntry(row)}><Text style={[s.remove, { color: tapped ? colors.textMuted : colors.danger }, busy && s.removeDisabled]}>Remover</Text></Pressable> : null}</View>; }) : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
+    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{loadError ? <View style={s.loadError}><Text accessibilityRole="alert" style={[s.name, { color: colors.text }]}>Não foi possível carregar os lançamentos</Text><Text style={[s.muted, { color: colors.textMuted }]}>A lista e o total de {formatMonth(selectedMonth)} não puderam ser atualizados agora. Verifique a conexão e tente de novo.</Text><Pressable accessibilityRole="button" accessibilityLabel="Tentar carregar os lançamentos de novo" onPress={() => { setLoading(true); void load(); }} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable></View> : displayRows.length ? displayRows.map(row => {
+      const entry = row.entry;
+      const expense = row.resource === 'expense';
+      const failed = row.badge?.status === 'failed';
+      const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending'));
+      const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending');
+      return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{row.badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{row.badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={`Remover ${entry.description}`} hitSlop={8} onPress={() => removeEntry(row)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable> : null}</View>;
+    }) : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
 
+    {offline.items.length > 0 ? <View testID="pendencias">
+      <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({offline.items.length})</Text>
+        <Text style={[s.muted, { color: colors.textMuted }]}>{offline.online ? 'Estes lançamentos serão enviados ao servidor em instantes.' : 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.'}</Text>
+        {offline.items.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
+          <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
+          {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}
+          {conflicted ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Resolver conflito: ${pendingTitle(item)}`} onPress={() => setConflictTarget({ itemId: item.id, operation: item.op === 'delete' ? 'remove' : 'edit', conflict: item.conflict! })} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Resolver conflito</Text></Pressable></View> : failed ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Tentar de novo: ${pendingTitle(item)}`} onPress={() => void offline.retry(item.id)} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`Descartar: ${pendingTitle(item)}`} onPress={() => setDiscardTarget(item)} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.surface }]}><Text style={[s.pendingButtonText, { color: colors.text }]}>Descartar</Text></Pressable></View> : null}
+        </View>; })}
+      </View>
+    </View> : null}
     <SectionTitle title="Orçamento mensal" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[s.summary, { color: colors.text }]}>{budgetSummary ?? 'Carregando orçamento do mês…'}</Text>{budgetCategories.map(item => <View key={item.category} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.spent)} / {money(item.planned)}</Text></View><Text style={[s.percent, { color: Number(item.usagePercentage) >= 100 ? colors.danger : colors.primary }]}>{Math.round(Number(item.usagePercentage))}%</Text><Pressable onPress={() => void deleteCategoryBudget(item.category)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Text style={[s.label, { color: colors.textMuted }]}>Definir limite por categoria</Text><View style={s.inline}>{<SelectChips values={categories} selected={budgetCategory} onSelect={setBudgetCategory} colors={colors} />}<TextInput value={budgetAmount} onChangeText={setBudgetAmount} keyboardType="decimal-pad" placeholder="0,00" placeholderTextColor={colors.textMuted} style={[s.smallInput, { color: colors.text, borderColor: colors.border }]} /></View><Button label="Salvar orçamento" onPress={() => void saveBudget()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Metas financeiras" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{goals.map(goal => <View key={goal.id} style={s.goal}><View style={s.inline}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{goal.name}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(goal.currentAmount)} de {money(goal.targetAmount)} · {Math.round(Number(goal.progressPercentage))}%</Text></View><Pressable onPress={() => void contribute(goal)}><Text style={[s.link, { color: colors.primary }]}>Aportar</Text></Pressable><Pressable onPress={() => void removeGoal(goal)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View><View style={[s.progress, { backgroundColor: colors.surfaceMuted }]}><View style={[s.progressFill, { backgroundColor: colors.primary, width: `${Math.min(100, Number(goal.progressPercentage))}%` }]} /></View></View>)}<Field placeholder="Nome da meta" value={goalName} onChangeText={setGoalName} colors={colors} /><Field placeholder="Valor alvo" value={goalAmount} onChangeText={setGoalAmount} keyboardType="decimal-pad" colors={colors} /><Button label="Criar meta" onPress={() => void saveGoal()} colors={colors} disabled={saving} /></View>
     <SectionTitle title="Recorrências" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{recurring.map(item => <View key={item.id} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{item.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{money(item.amount)} · {item.frequency === 'MONTHLY' ? 'Mensal' : item.frequency}</Text></View><Text style={[s.status, { color: item.active ? colors.positive : colors.textMuted }]}>{item.active ? 'Ativa' : 'Pausada'}</Text><Pressable onPress={() => void toggleRecurring(item)}><Text style={[s.link, { color: colors.primary }]}>{item.active ? 'Pausar' : 'Ativar'}</Text></Pressable><Pressable onPress={() => void removeRecurring(item)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable></View>)}<Field placeholder="Descrição da recorrência" value={recurringDescription} onChangeText={setRecurringDescription} colors={colors} /><Field placeholder="Valor mensal" value={recurringAmount} onChangeText={setRecurringAmount} keyboardType="decimal-pad" colors={colors} /><Button label="Criar recorrência mensal" onPress={() => void saveRecurring()} colors={colors} disabled={saving} /></View>
@@ -426,4 +418,4 @@ function SectionTitle({ title, colors }: { title: string; colors: typeof palette
 function Field({ colors, ...props }: { colors: typeof palette.light } & React.ComponentProps<typeof TextInput>) { return <TextInput {...props} placeholderTextColor={colors.textMuted} style={[s.input, { color: colors.text, borderColor: colors.border }]} />; }
 function Button({ label, onPress, colors, disabled }: { label: string; onPress: () => void; colors: typeof palette.light; disabled: boolean }) { return <Pressable disabled={disabled} onPress={onPress} style={[s.button, { backgroundColor: colors.primary }, disabled && s.disabled]}>{disabled ? <ActivityIndicator color="#fff" /> : <Text style={s.buttonText}>{label}</Text>}</Pressable>; }
 function SelectChips({ values, selected, onSelect, colors }: { values: string[]; selected: string; onSelect: (value: string) => void; colors: typeof palette.light }) { return <View style={s.chips}>{values.map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={categoryLabel(value)} accessibilityState={{ selected: value === selected }} onPress={() => onSelect(value)} style={[s.chip, { backgroundColor: value === selected ? colors.primary : colors.primarySoft }]}><Text style={{ color: value === selected ? '#fff' : colors.primary, fontFamily: 'Inter_700Bold', fontSize: 11 }}>{categoryLabel(value)}</Text></Pressable>)}</View>; }
-const s = StyleSheet.create({ title: { fontFamily: 'Inter_800ExtraBold', fontSize: 28, letterSpacing: -.8 }, muted: { fontFamily: 'Inter_400Regular', fontSize: 13, lineHeight: 19 }, hero: { borderRadius: radius.card, padding: 20, gap: 7 }, heroLabel: { fontFamily: 'Inter_500Medium', fontSize: 13 }, heroValue: { fontFamily: 'Inter_800ExtraBold', fontSize: 29 }, monthRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, monthButton: { fontFamily: 'Inter_800ExtraBold', fontSize: 25, paddingHorizontal: 12 }, monthLabel: { fontFamily: 'Inter_700Bold', fontSize: 14, textTransform: 'capitalize' }, section: { fontFamily: 'Inter_700Bold', fontSize: 19, marginTop: 4 }, card: { borderWidth: 1, borderRadius: radius.component, padding: 16, gap: 13 }, label: { fontFamily: 'Inter_700Bold', fontSize: 13 }, summary: { fontFamily: 'Inter_700Bold', fontSize: 16 }, budgetRow: { flexDirection: 'row', alignItems: 'center', gap: 10 }, name: { fontFamily: 'Inter_700Bold', fontSize: 14 }, amount: { fontFamily: 'Inter_700Bold', fontSize: 13 }, percent: { fontFamily: 'Inter_800ExtraBold', fontSize: 14 }, status: { fontFamily: 'Inter_700Bold', fontSize: 12 }, inline: { flexDirection: 'row', alignItems: 'center', gap: 8 }, chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, flex: 1 }, chip: { paddingHorizontal: 8, paddingVertical: 7, borderRadius: radius.pill }, smallInput: { width: 76, minHeight: 40, borderWidth: 1, borderRadius: radius.control, paddingHorizontal: 8, fontSize: 13 }, input: { minHeight: 46, borderWidth: 1, borderRadius: radius.control, paddingHorizontal: 12, fontFamily: 'Inter_400Regular', fontSize: 14 }, button: { minHeight: 46, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center' }, buttonText: { color: '#fff', fontFamily: 'Inter_700Bold' }, disabled: { opacity: .6 }, goal: { gap: 9 }, link: { fontFamily: 'Inter_700Bold', fontSize: 12 }, remove: { fontFamily: 'Inter_700Bold', fontSize: 11 }, removeDisabled: { opacity: .35 }, settledRow: { opacity: .5 }, loadError: { gap: 10, alignItems: 'flex-start' }, badge: { borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 4 }, badgeInline: { alignSelf: 'flex-start', marginTop: 4 }, badgeText: { fontFamily: 'Inter_700Bold', fontSize: 11 }, progress: { height: 7, borderRadius: 99, overflow: 'hidden' }, progressFill: { height: 7, borderRadius: 99 }, cta: { borderRadius: radius.control, minHeight: 50, alignItems: 'center', justifyContent: 'center' }, ctaText: { fontFamily: 'Inter_700Bold', color: '#fff' }, pendingHeading: { fontFamily: 'Inter_700Bold', fontSize: 16 }, pendingItem: { borderTopWidth: 1, paddingTop: 12, gap: 8 }, pendingTop: { flexDirection: 'row', alignItems: 'center', gap: 10 }, pendingError: { fontFamily: 'Inter_500Medium', fontSize: 13, lineHeight: 19 }, pendingActions: { flexDirection: 'row', gap: 8 }, pendingButton: { flex: 1, minHeight: 42, borderRadius: radius.control, borderWidth: 1, borderColor: 'transparent', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 }, pendingButtonText: { fontFamily: 'Inter_700Bold', fontSize: 13 } });
+const s = StyleSheet.create({ title: { fontFamily: 'Inter_800ExtraBold', fontSize: 28, letterSpacing: -.8 }, muted: { fontFamily: 'Inter_400Regular', fontSize: 13, lineHeight: 19 }, hero: { borderRadius: radius.card, padding: 20, gap: 7 }, heroLabel: { fontFamily: 'Inter_500Medium', fontSize: 13 }, heroValue: { fontFamily: 'Inter_800ExtraBold', fontSize: 29 }, monthRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, monthButton: { fontFamily: 'Inter_800ExtraBold', fontSize: 25, paddingHorizontal: 12 }, monthLabel: { fontFamily: 'Inter_700Bold', fontSize: 14, textTransform: 'capitalize' }, section: { fontFamily: 'Inter_700Bold', fontSize: 19, marginTop: 4 }, card: { borderWidth: 1, borderRadius: radius.component, padding: 16, gap: 13 }, label: { fontFamily: 'Inter_700Bold', fontSize: 13 }, summary: { fontFamily: 'Inter_700Bold', fontSize: 16 }, budgetRow: { flexDirection: 'row', alignItems: 'center', gap: 10 }, name: { fontFamily: 'Inter_700Bold', fontSize: 14 }, amount: { fontFamily: 'Inter_700Bold', fontSize: 13 }, percent: { fontFamily: 'Inter_800ExtraBold', fontSize: 14 }, status: { fontFamily: 'Inter_700Bold', fontSize: 12 }, inline: { flexDirection: 'row', alignItems: 'center', gap: 8 }, chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, flex: 1 }, chip: { paddingHorizontal: 8, paddingVertical: 7, borderRadius: radius.pill }, smallInput: { width: 76, minHeight: 40, borderWidth: 1, borderRadius: radius.control, paddingHorizontal: 8, fontSize: 13 }, input: { minHeight: 46, borderWidth: 1, borderRadius: radius.control, paddingHorizontal: 12, fontFamily: 'Inter_400Regular', fontSize: 14 }, button: { minHeight: 46, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center' }, buttonText: { color: '#fff', fontFamily: 'Inter_700Bold' }, disabled: { opacity: .6 }, goal: { gap: 9 }, link: { fontFamily: 'Inter_700Bold', fontSize: 12 }, remove: { fontFamily: 'Inter_700Bold', fontSize: 11 }, loadError: { gap: 10, alignItems: 'flex-start' }, badge: { borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 4 }, badgeInline: { alignSelf: 'flex-start', marginTop: 4 }, badgeText: { fontFamily: 'Inter_700Bold', fontSize: 11 }, progress: { height: 7, borderRadius: 99, overflow: 'hidden' }, progressFill: { height: 7, borderRadius: 99 }, cta: { borderRadius: radius.control, minHeight: 50, alignItems: 'center', justifyContent: 'center' }, ctaText: { fontFamily: 'Inter_700Bold', color: '#fff' }, pendingHeading: { fontFamily: 'Inter_700Bold', fontSize: 16 }, pendingItem: { borderTopWidth: 1, paddingTop: 12, gap: 8 }, pendingTop: { flexDirection: 'row', alignItems: 'center', gap: 10 }, pendingError: { fontFamily: 'Inter_500Medium', fontSize: 13, lineHeight: 19 }, pendingActions: { flexDirection: 'row', gap: 8 }, pendingButton: { flex: 1, minHeight: 42, borderRadius: radius.control, borderWidth: 1, borderColor: 'transparent', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 }, pendingButtonText: { fontFamily: 'Inter_700Bold', fontSize: 13 } });

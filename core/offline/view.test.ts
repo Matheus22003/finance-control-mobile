@@ -60,17 +60,13 @@ describe('finance rows with offline items', () => {
     expect(offlineStatusLabel).toEqual({ pending: 'aguardando sincronizar', sending: 'enviando', failed: 'não sincronizou' });
   });
 
-  it('keeps a server entry in place with the queue badge while its removal is pending or sending, still counted in the total', () => {
+  it('takes a server entry out of the list and of the total while its removal is pending or sending (it lives only in Pendencias)', () => {
     for (const status of ['pending', 'sending'] as const) {
       const deletion = deleteItem({ status });
       const rows = buildFinanceRows([serverExpense, serverIncome], [deletion], '2026-12');
-      expect(rows.map(row => row.id)).toEqual(['exp-1', 'inc-1']);
-      const row = rows.find(entry => entry.id === 'exp-1')!;
-      // A linha não some nem o total cai antes de a remoção ser confirmada: fica no lugar com o selo.
-      expect(row.item).toBe(deletion);
-      expect(row.badge).toEqual({ status, label: offlineStatusLabel[status] });
-      expect(row.settled).toBeUndefined();
-      expect(sumExpenses(rows)).toBe(100);
+      expect(rows.map(row => row.id)).toEqual(['inc-1']);
+      expect(rows.some(row => row.id === 'exp-1')).toBe(false);
+      expect(sumExpenses(rows)).toBe(0);
     }
   });
 
@@ -82,21 +78,18 @@ describe('finance rows with offline items', () => {
     expect(row.item).toBe(deletion);
     expect(row.badge).toEqual({ status: 'failed', label: 'não sincronizou' });
     expect(sumExpenses(rows)).toBe(100);
+    expect(rows.map(entry => entry.id)).toEqual(['exp-1', 'inc-1']);
   });
 
-  it('keeps a server income whose removal is pending in place using its own resource', () => {
+  it('keeps a server income whose removal is pending out of the list using its own resource', () => {
     const deletion = deleteItem({ id: 'delete:2', resource: 'income', serverId: 'inc-1', summary: { description: 'Salario ficticio', amount: 1000, transactionDate: '2026-12-05' } });
     const rows = buildFinanceRows([serverExpense, serverIncome], [deletion], '2026-12');
-    expect(rows.map(row => row.id)).toEqual(['exp-1', 'inc-1']);
-    const row = rows.find(entry => entry.id === 'inc-1')!;
-    expect(row.item).toBe(deletion);
-    expect(row.badge).toEqual({ status: 'pending', label: 'aguardando sincronizar' });
+    expect(rows.map(row => row.id)).toEqual(['exp-1']);
+    expect(rows.some(row => row.id === 'inc-1')).toBe(false);
     expect(sumExpenses(rows)).toBe(100);
   });
 
-  it('takes the server entry out of the list and of the total as soon as its removal leaves the queue (confirmed)', () => {
-    // Confirmada, a remoção sai da fila; a tela desenha o espaço inerte por alguns segundos e
-    // o total já não conta o valor.
+  it('keeps the server entry out of the list and of the total as soon as its removal leaves the queue (confirmed)', () => {
     const rows = buildFinanceRows([serverExpense, serverIncome], [], '2026-12');
     expect(rows.map(row => row.id)).toEqual(['exp-1', 'inc-1']);
     expect(rows.every(row => row.badge === undefined && row.item === undefined)).toBe(true);
@@ -202,6 +195,15 @@ describe('finance rows with offline items', () => {
       const rows = buildFinanceRows([serverExpense], [conflictedDelete], '2026-12');
       expect(rows[0]).toMatchObject({ id: 'exp-1', conflict: true, badge: { status: 'failed', label: 'conflito' } });
       expect(rows[0]!.entry).toMatchObject({ description: 'Mercado ficticio' });
+    });
+
+    it('shows a removal that failed without conflict back in its original position with the failed badge and counted in the total', () => {
+      const failedDelete = deleteItem({ status: 'failed', errorKind: 'retryable', attempts: 4, error: 'O servidor recusou a remoção.' });
+      const rows = buildFinanceRows([serverExpense, serverIncome], [failedDelete], '2026-12');
+      expect(rows.map(row => row.id)).toEqual(['exp-1', 'inc-1']);
+      expect(rows[0]).toMatchObject({ id: 'exp-1', badge: { status: 'failed', label: 'não sincronizou' }, item: failedDelete });
+      expect(rows[0]!.conflict).toBe(false);
+      expect(sumExpenses(rows)).toBe(100);
     });
   });
 });
