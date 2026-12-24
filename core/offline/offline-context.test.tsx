@@ -61,6 +61,9 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const roots: Root[] = [];
 let latest: OfflineContextValue | null = null;
 
+/** Idempotency-Key que o finance-service declara: UUID (versão 4, variante RFC). */
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function Probe() {
   latest = useOffline();
   return createElement('Text', null, `items:${latest.items.map(item => `${item.op}:${item.status}`).join(',') || 'none'}|online:${latest.online}|pending:${latest.hasPending}|offline:${latest.offline}`);
@@ -94,7 +97,7 @@ const expensePayload = { description: 'Cafe ficticio', amount: 12.5, transaction
 const queuedExpense: OfflineQueue = {
   version: 1,
   items: [{
-    op: 'create', id: 'local:a1', resource: 'expense', payload: expensePayload, idempotencyKey: 'chave-a1',
+    op: 'create', id: 'local:a1', resource: 'expense', payload: expensePayload, idempotencyKey: '11111111-1111-4111-8111-111111111111',
     status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z',
   }],
 };
@@ -132,7 +135,7 @@ describe('OfflineProvider', () => {
     await act(async () => { await flush(); });
 
     // A fila carregada é enviada sozinha assim que o provedor assume a conta.
-    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+    expect(api.calls).toEqual(['POST expense Cafe ficticio 11111111-1111-4111-8111-111111111111']);
     expect(textOf(root)).toBe('items:none|online:true|pending:false|offline:false');
     expect(testState.notifyRefreshHint).toHaveBeenCalledOnce();
     expect(storage.data['user-a']!.items).toEqual([]);
@@ -154,7 +157,7 @@ describe('OfflineProvider', () => {
       await flush();
     });
 
-    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+    expect(api.calls).toEqual(['POST expense Cafe ficticio 11111111-1111-4111-8111-111111111111']);
     expect(textOf(root)).toContain('items:none|online:true|pending:false');
   });
 
@@ -171,7 +174,7 @@ describe('OfflineProvider', () => {
       for (const listener of testState.appStateListeners) listener('active');
       await flush();
     });
-    expect(api.calls).toEqual(['POST expense Cafe ficticio chave-a1']);
+    expect(api.calls).toEqual(['POST expense Cafe ficticio 11111111-1111-4111-8111-111111111111']);
   });
 
   it('submits a new transaction through the queue: sent when online, queued when offline', async () => {
@@ -300,7 +303,7 @@ describe('OfflineProvider', () => {
         items: [{
           op: 'create', id: 'local:b1', resource: 'income',
           payload: { description: 'Receita da conta B', amount: 77, transactionDate: '2026-12-24' },
-          idempotencyKey: 'chave-b1', status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z',
+          idempotencyKey: '22222222-2222-4222-8222-222222222222', status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z',
         }],
       },
     });
@@ -321,7 +324,7 @@ describe('OfflineProvider', () => {
 
     online = true;
     await act(async () => { await latest!.syncNow(); await flush(); });
-    expect(bundle.calls).toEqual(['POST income Receita da conta B chave-b1']);
+    expect(bundle.calls).toEqual(['POST income Receita da conta B 22222222-2222-4222-8222-222222222222']);
     expect(bundle.api.createExpense).not.toHaveBeenCalled();
 
     // Sair não apaga a fila da conta A no disco; ela volta ao entrar de novo.
@@ -340,7 +343,7 @@ describe('OfflineProvider', () => {
       root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => online}><Probe /></OfflineProvider>);
       await flush();
     });
-    expect(bundle.calls).toEqual(['POST income Receita da conta B chave-b1', 'POST expense Cafe ficticio chave-a1']);
+    expect(bundle.calls).toEqual(['POST income Receita da conta B 22222222-2222-4222-8222-222222222222', 'POST expense Cafe ficticio 11111111-1111-4111-8111-111111111111']);
     expect(latest!.items).toEqual([]);
   });
 
@@ -423,6 +426,119 @@ describe('OfflineProvider', () => {
 
     await act(async () => { expect(await latest!.refreshOnline()).toBe(false); await flush(); });
     expect(textOf(root)).toContain('offline:true');
+  });
+
+  it('generates the real queue Idempotency-Key as a UUID v4 and sends it in the POST (not the provider id)', async () => {
+    // Sem apiImpl: provider real; só o fetch é dublado para ver o cabeçalho que sai de fato.
+    const requests: Array<{ method: string; path: string; key: string | null }> = [];
+    const responses: unknown[] = [];
+    const fetchDouble = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const path = String(url).replace(/^https?:\/\/[^/]+/, '');
+      const headers = new Headers(init?.headers);
+      requests.push({ method, path, key: headers.get('Idempotency-Key') });
+      if (method === 'POST') {
+        const next = responses.shift();
+        if (next instanceof Error) throw next;
+        return Response.json(next ?? { id: 'srv-created' }, { status: 201 });
+      }
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    vi.stubGlobal('fetch', fetchDouble);
+    try {
+      const storage = createMemoryStorage();
+      let online = true;
+      const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+      const checkOnlineImpl = vi.fn(async () => online);
+      try {
+        await act(async () => {
+          root.render(<OfflineProvider storage={storage} checkOnlineImpl={checkOnlineImpl}><Probe /></OfflineProvider>);
+          await flush();
+        });
+
+        // Online: o POST sai com a chave UUID v4 gerada pelo controller (não com o id local do provider).
+        let result: string | undefined;
+        await act(async () => {
+          result = await latest!.submitCreate('expense', expensePayload);
+          await flush();
+        });
+        expect(result).toBe('sent');
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({ method: 'POST', path: '/api/v1/finance/expenses' });
+        expect(requests[0]!.key).toMatch(UUID_V4);
+        expect(requests[0]!.key).not.toMatch(/^local:/);
+        // O id local continua com o prefixo da fila, mas é UUID também (não base36).
+        expect(storage.data['user-a']!.items).toEqual([]);
+
+        // Offline: a criação fica na fila com a chave UUID já gravada e a envia igual quando a rede volta.
+        online = false;
+        await act(async () => { await latest!.syncNow(); await flush(); });
+        await act(async () => {
+          result = await latest!.submitCreate('income', { description: 'Freela ficticio', amount: 80, transactionDate: '2026-12-24' });
+          await flush();
+        });
+        expect(result).toBe('queued');
+        const queued = storage.data['user-a']!.items[0]!;
+        expect(queued.op).toBe('create');
+        if (queued.op === 'create') {
+          expect(queued.id).toMatch(/^local:/);
+          expect(queued.idempotencyKey).toMatch(UUID_V4);
+          expect(queued.idempotencyKey).not.toBe(queued.id.replace(/^local:/, ''));
+        }
+        online = true;
+        await act(async () => { await latest!.syncNow(); await flush(); });
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toMatchObject({ method: 'POST', path: '/api/v1/finance/incomes' });
+        expect(requests[1]!.key).toMatch(UUID_V4);
+        expect(requests[1]!.key).toBe((queued as { idempotencyKey: string }).idempotencyKey);
+        expect(latest!.items).toEqual([]);
+      } finally {
+        await act(async () => { root.unmount(); await flush(4); });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps a valid UUID key from disk untouched and migrates a legacy base36 key at load without duplicating', async () => {
+    const validKey = '44444444-4444-4444-8444-444444444444';
+    const legacyKey = 'mfx7u1k2-a1b2c3d4';
+    const storage = createMemoryStorage({
+      'user-a': {
+        version: 1,
+        items: [
+          // Chave UUID válida: pode ter criado; tem de ser reenviada igual (replay idempotente).
+          { op: 'create', id: 'local:ok', resource: 'expense', payload: expensePayload, idempotencyKey: validKey, status: 'pending', attempts: 0, createdAt: '2026-12-24T10:00:00Z' },
+          // Chave legada fora do formato UUID: o servidor recusou antes de criar; ganha UUID nova.
+          { op: 'create', id: 'local:old', resource: 'income', payload: { description: 'Receita antiga', amount: 30, transactionDate: '2026-12-24' }, idempotencyKey: legacyKey, status: 'failed', attempts: 4, error: 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.', errorKind: 'terminal', createdAt: '2026-12-24T09:00:00Z' },
+        ],
+      },
+    });
+    const bundle = makeApi();
+    let online = false;
+    await renderProvider(storage, bundle, async () => online);
+    await act(async () => { await flush(); });
+
+    const migrated = storage.data['user-a']!.items.find(item => item.id === 'local:old')!;
+    if (migrated.op !== 'create') throw new Error('expected create');
+    expect(migrated.idempotencyKey).toMatch(UUID_V4);
+    expect(migrated.idempotencyKey).not.toBe(legacyKey);
+    // A migração já ficou gravada no disco, e o item legado que falhou volta a tentar sozinho.
+    expect(migrated.status).toBe('pending');
+    expect(migrated.error).toBeUndefined();
+    const kept = storage.data['user-a']!.items.find(item => item.id === 'local:ok')!;
+    if (kept.op !== 'create') throw new Error('expected create');
+    expect(kept.idempotencyKey).toBe(validKey);
+    expect(bundle.calls).toEqual([]);
+
+    online = true;
+    await act(async () => { await latest!.syncNow(); await flush(); });
+    expect(bundle.calls).toEqual([
+      'POST expense Cafe ficticio ' + validKey,
+      'POST income Receita antiga ' + migrated.idempotencyKey,
+    ]);
+    expect(latest!.items).toEqual([]);
+    expect(storage.data['user-a']!.items).toEqual([]);
   });
 
   it('confirms a lost-response delete through the real API probe: GET by id 404 means removed, 200 means still pending until a later probe', async () => {

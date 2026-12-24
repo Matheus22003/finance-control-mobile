@@ -34,9 +34,6 @@ const api: OfflineApi = {
     }
   },
 };
-function newId(): string {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 type ProviderProps = PropsWithChildren<{
   /** Para testes: substitui o armazenamento em arquivo, a checagem de rede e a API. */
@@ -97,7 +94,6 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
       checkOnline: () => (onlineRef.current ?? checkOnline)(),
       onQueueChanged: next => setSnapshot({ items: next.items, online: next.online, checked: Boolean(next.checked) }),
       onSynced: () => notifyRef.current(),
-      newId,
     });
   }
   const controller = controllerRef.current;

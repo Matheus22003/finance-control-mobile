@@ -40,6 +40,8 @@ export type OfflineControllerDeps = {
   checkOnline: () => Promise<boolean>;
   onQueueChanged?: (snapshot: OfflineSnapshot) => void;
   onSynced?: () => void;
+  /** Gerador do Idempotency-Key (UUID). Padrão: crypto.randomUUID com fallback UUID v4. */
+  newUuid?: () => string;
   newId?: () => string;
   now?: () => number;
   /** Esperas crescentes entre retentativas. Padrão: 2 s, 8 s, 30 s. */
@@ -165,14 +167,6 @@ function describeFailure(error: unknown, op: OfflineItem['op']): Failure {
   };
 }
 
-function fallbackId(): string {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
-    const random = (Math.random() * 16) | 0;
-    const value = char === 'x' ? random : (random & 0x3) | 0x8;
-    return value.toString(16);
-  });
-}
-
 export function createMemoryStorage(initial?: Record<string, OfflineQueue>): OfflineStorage & { data: Record<string, OfflineQueue>; writes: number } {
   const data: Record<string, OfflineQueue> = {};
   for (const [key, value] of Object.entries(initial ?? {})) data[key] = { version: 1, items: value.items.map(item => ({ ...item })) };
@@ -250,7 +244,13 @@ export class OfflineController {
       if (!pending) {
         pending = this.deps.storage.load(userId)
           .catch(() => emptyQueue())
-          .then(loaded => { this.queues.set(userId, Q.normalizeLoadedQueue(loaded)); })
+          .then(async loaded => {
+            const normalized = Q.normalizeLoadedQueue(loaded);
+            const { queue: migrated, changed } = Q.migrateLegacyCreateKeys(normalized);
+            this.queues.set(userId, migrated);
+            // Chave legada trocada ao carregar: já fica gravada no disco antes de tentar enviar.
+            if (changed) await this.persist(userId);
+          })
           .finally(() => { this.loading.delete(userId); });
         this.loading.set(userId, pending);
       }
@@ -265,7 +265,7 @@ export class OfflineController {
   async submitCreate(input: { resource: OfflineResource; payload: OfflineCreatePayload }): Promise<SubmitResult> {
     const userId = this.requireUser();
     const id = `${LOCAL_PREFIX}${this.newId()}`;
-    const idempotencyKey = this.newId();
+    const idempotencyKey = this.newKey();
     this.update(userId, queue => Q.addCreate(queue, { id, resource: input.resource, payload: input.payload, idempotencyKey, createdAt: new Date(this.now()).toISOString() }));
     await this.persist(userId);
     const before = this.completedRounds;
@@ -377,7 +377,7 @@ export class OfflineController {
           id: createId,
           resource: item.resource,
           payload,
-          idempotencyKey: this.newId(),
+          idempotencyKey: this.newKey(),
           createdAt: new Date(this.now()).toISOString(),
         });
       });
@@ -759,8 +759,15 @@ export class OfflineController {
 
   private newId(): string {
     if (this.deps.newId) return this.deps.newId();
-    const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
-    return cryptoApi?.randomUUID ? cryptoApi.randomUUID() : fallbackId();
+    return Q.createUuid();
+  }
+
+  /**
+   * Idempotency-Key vai no cabeçalho que o finance-service declara como UUID. O gerador é sempre
+   * UUID, mesmo que `deps.newId` (ids locais) devolva outra coisa: a chave sai do contrato local.
+   */
+  private newKey(): string {
+    return this.deps.newUuid ? this.deps.newUuid() : Q.createUuid();
   }
 
   private now(): number {
