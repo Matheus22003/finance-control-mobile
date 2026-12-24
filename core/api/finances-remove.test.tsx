@@ -76,7 +76,8 @@ function getTextContent(instance: TestInstance): string {
 function getAllText(root: Root): string {
   return root.container.queryAll(instance => instance.type === 'Text', { includeSelf: true })
     .map(getTextContent)
-    .join(' | ');
+    .join(' | ')
+    .replace(/\u00a0/g, ' ');
 }
 
 function removeButtons(root: Root): TestInstance[] {
@@ -173,18 +174,21 @@ describe('removing a transaction from the finances list', () => {
     vi.unstubAllGlobals();
   });
 
-  it('hides the item immediately, sends only one delete request and keeps the confirmed result', async () => {
+  it('keeps the tapped item in place with a Removendo badge and unchanged total until the server confirms', async () => {
     server.deleteGate = createDeferred<Response>();
     const root = await renderScreen();
     expect(getAllText(root)).toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 133,45');
 
     await pressRemoveAt(root, 0);
 
     expect(deletes()).toHaveLength(1);
     expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-1');
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Removendo…');
     expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 133,45');
 
     await act(async () => {
       server.deleteGate!.resolve(new Response(null, { status: 204 }));
@@ -192,7 +196,9 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).not.toContain('Removendo…');
     expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 10,00');
     expect(testState.alert).not.toHaveBeenCalled();
     expect(expenseReads().length).toBeGreaterThanOrEqual(2);
   });
@@ -202,7 +208,7 @@ describe('removing a transaction from the finances list', () => {
     const root = await renderScreen();
 
     await pressRemoveAt(root, 0);
-    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Removendo…');
 
     await act(async () => {
       server.deleteGate!.resolve(json({ detail: 'erro' }, 500));
@@ -211,6 +217,9 @@ describe('removing a transaction from the finances list', () => {
 
     expect(getAllText(root)).toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).toContain('R$ 133,45');
+    expect(removeButtons(root).every(button => button.props.disabled === false)).toBe(true);
     expect(testState.alert).toHaveBeenCalledOnce();
     expect(testState.alert).toHaveBeenCalledWith(
       'Não foi possível remover o lançamento',
@@ -238,15 +247,138 @@ describe('removing a transaction from the finances list', () => {
 
     expect(deletes()).toHaveLength(1);
     expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Onibus ficticio');
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
-  it('clears the optimistic hide when a reload brings the item back from the server', async () => {
+  it('two rapid taps on Remover of the first item send exactly one DELETE and leave the neighbor intact (b14 defect)', async () => {
+    server.deleteGate = createDeferred<Response>();
+    const root = await renderScreen();
+    const [first, second] = removeButtons(root);
+
+    // O primeiro toque desabilita o Remover de todos os itens e o item tocado não sai do lugar.
+    await act(async () => {
+      first!.props.onPress?.();
+      await flushMicrotasks(2);
+    });
+    expect(getAllText(root)).toContain('Mercado ficticio');
+    expect(removeButtons(root).every(button => button.props.disabled === true)).toBe(true);
+
+    // O segundo toque chega antes de o servidor responder. Mesmo invocando o handler à força
+    // (como o toque que cairia na linha vizinha), nada é emitido e o vizinho não é tocado.
+    await act(async () => {
+      removeButtons(root)[0]!.props.onPress?.();
+      removeButtons(root)[1]!.props.onPress?.();
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-1');
+    expect(getAllText(root)).toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 133,45');
+
+    await act(async () => {
+      server.deleteGate!.resolve(new Response(null, { status: 204 }));
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
+  });
+
+  it('four or five quick taps at the same spot emit a single DELETE', async () => {
+    server.deleteGate = createDeferred<Response>();
+    const root = await renderScreen();
+    const tapped = removeButtons(root)[0]!;
+
+    await act(async () => {
+      for (let tap = 0; tap < 5; tap += 1) tapped.props.onPress?.();
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).toContain('Removendo…');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+
+    await act(async () => {
+      server.deleteGate!.resolve(new Response(null, { status: 204 }));
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+  });
+
+  it('rapid taps on different rows while one removal is pending emit a single DELETE', async () => {
+    server.deleteGate = createDeferred<Response>();
+    const root = await renderScreen();
+
+    await act(async () => {
+      removeButtons(root)[0]!.props.onPress?.();
+      await flushMicrotasks(2);
+    });
+    await act(async () => {
+      removeButtons(root)[1]!.props.onPress?.();
+      removeButtons(root)[0]!.props.onPress?.();
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(String(deletes()[0]![0])).toContain('/api/v1/finance/expenses/expense-1');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    // O selo fica só no item tocado, ainda no lugar; o vizinho nunca entrou em remoção.
+    expect(getAllText(root).match(/Removendo…/g)).toHaveLength(1);
+    expect(getAllText(root)).toContain('Mercado ficticio | 24/12/2026 · Alimentação | Removendo… | − R$ 123,45');
+    expect(getAllText(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
+
+    await act(async () => {
+      server.deleteGate!.resolve(new Response(null, { status: 204 }));
+      await flushMicrotasks();
+    });
+
+    expect(deletes()).toHaveLength(1);
+    expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
+  });
+
+  it('releases the lock after the confirmation so the next item can be removed normally', async () => {
     server.deleteGate = createDeferred<Response>();
     const root = await renderScreen();
 
     await pressRemoveAt(root, 0);
+    await act(async () => {
+      server.deleteGate!.resolve(new Response(null, { status: 204 }));
+      await flushMicrotasks();
+    });
     expect(getAllText(root)).not.toContain('Mercado ficticio');
+
+    server.deleteGate = createDeferred<Response>();
+    await pressRemoveAt(root, 0);
+    expect(deletes()).toHaveLength(2);
+    expect(String(deletes()[1]![0])).toContain('/api/v1/finance/expenses/expense-2');
+    expect(getAllText(root)).toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('Removendo…');
+
+    await act(async () => {
+      server.deleteGate!.resolve(new Response(null, { status: 204 }));
+      await flushMicrotasks();
+    });
+    expect(getAllText(root)).not.toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
+    expect(testState.alert).not.toHaveBeenCalled();
+  });
+
+  it('keeps the item, the badge and the total coherent when a reload happens while the removal is pending', async () => {
+    server.deleteGate = createDeferred<Response>();
+    const root = await renderScreen();
+
+    await pressRemoveAt(root, 0);
+    expect(getAllText(root)).toContain('Removendo…');
 
     const refreshControl = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
     await act(async () => {
@@ -255,6 +387,8 @@ describe('removing a transaction from the finances list', () => {
     });
 
     expect(getAllText(root)).toContain('Mercado ficticio');
+    expect(getAllText(root)).toContain('Removendo…');
+    expect(getAllText(root)).toContain('R$ 133,45');
     expect(deletes()).toHaveLength(1);
 
     await act(async () => {
@@ -262,5 +396,7 @@ describe('removing a transaction from the finances list', () => {
       await flushMicrotasks();
     });
     expect(getAllText(root)).not.toContain('Mercado ficticio');
+    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).toContain('Onibus ficticio');
   });
 });
