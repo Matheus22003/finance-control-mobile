@@ -7,6 +7,11 @@ const LOWERCASE_PATTERN = /\p{Ll}/u;
 const DIGIT_PATTERN = /\p{Nd}/u;
 const SYMBOL_PATTERN = /[^\p{L}\p{Nd}]/u;
 
+/** Mesma regra de e-mail usada no cadastro, reutilizada pela recuperação de senha. */
+export function isValidEmail(value: string): boolean {
+  return EMAIL_PATTERN.test(value.trim().toLowerCase());
+}
+
 export function validateRegistration(input: {
   displayName: string;
   email: string;
