@@ -2,6 +2,8 @@ import { act, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
+import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import TransactionEdit from '@/app/transaction-edit';
 import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
 
@@ -178,11 +180,27 @@ function conflictItem(overrides: Partial<Extract<OfflineItem, { op: 'update' }>>
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<TransactionEdit />);
+    root.render(<SafeAreaProvider><NoticeProvider><TransactionEdit /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);
   return root;
+}
+
+/** Diálogo de aviso do design system aberto (Modal visível), ou null. */
+function noticeModal(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true && getTextContent(instance).includes('Entendi'), { includeSelf: true })[0] ?? null;
+}
+
+/** Texto do diálogo de aviso aberto. */
+function noticeText(root: Root): string {
+  const modal = noticeModal(root);
+  return modal ? getTextContent(modal) : '';
+}
+
+/** Aviso discreto não bloqueante (faixa flutuante), ou null. */
+function discreetNotice(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.props.testID === 'aviso-discreto', { includeSelf: true })[0] ?? null;
 }
 
 describe('editing a transaction with the offline queue', () => {
@@ -216,10 +234,12 @@ describe('editing a transaction with the offline queue', () => {
     expect(testState.offline.submitUpdate).toHaveBeenCalledWith('expense', 'expense-1', { description: 'Mercado editado', amount: 55.5, transactionDate: '2026-12-20', category: 'FOOD' }, '2026-12-20T10:00:00Z');
     expect(writes()).toHaveLength(0);
     expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).toBeNull();
+    expect(discreetNotice(root)).toBeNull();
     expect(testState.back).toHaveBeenCalledOnce();
   });
 
-  it('keeps the edit on the device and tells the person when there is no connection', async () => {
+  it('keeps the edit on the device and shows the discreet design-system notice (no native dialog, no OK) when there is no connection', async () => {
     testState.offline.snapshot = { items: [], online: false };
     testState.offline.submitUpdate.mockResolvedValue({ status: 'queued' });
     const root = await renderScreen();
@@ -227,7 +247,17 @@ describe('editing a transaction with the offline queue', () => {
     await type(root, 'Descrição', 'Mercado offline');
     await press(root, 'Salvar alterações');
 
-    expect(testState.alert).toHaveBeenCalledWith('Alteração guardada no aparelho', 'Sem conexão com o servidor agora. A mudança já aparece nas suas finanças e será enviada sozinha quando a conexão voltar.');
+    // Aviso discreto do design system: texto em português, anunciado em voz educada, sem Modal e sem OK.
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).toBeNull();
+    const band = discreetNotice(root);
+    expect(band).not.toBeNull();
+    expect(band!.type).not.toBe('Modal');
+    const bandText = getTextContent(band!);
+    expect(bandText).toContain('Alteração guardada no aparelho');
+    expect(bandText).toContain('Sem conexão com o servidor agora. A mudança já aparece nas suas finanças e será enviada sozinha quando a conexão voltar.');
+    const polite = root.container.queryAll(instance => instance.props.accessibilityLiveRegion === 'polite' && getTextContent(instance).includes('Alteração guardada no aparelho'), { includeSelf: true });
+    expect(polite.length).toBeGreaterThanOrEqual(1);
     expect(testState.back).toHaveBeenCalledOnce();
     expect(writes()).toHaveLength(0);
   });
@@ -367,7 +397,11 @@ describe('editing a transaction with the offline queue', () => {
     await press(root, 'Salvar alterações');
 
     expect(testState.offline.submitUpdate).toHaveBeenCalledWith('income', 'local:9', { description: 'Freela ficticio', amount: 350, transactionDate: '2026-12-24' });
-    expect(testState.alert).toHaveBeenCalledWith('Alteração guardada no aparelho', 'O lançamento ainda não foi enviado ao servidor. A versão atualizada será enviada sozinha quando a conexão voltar.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).toBeNull();
+    expect(discreetNotice(root)).not.toBeNull();
+    expect(getTextContent(discreetNotice(root)!)).toContain('Alteração guardada no aparelho');
+    expect(getTextContent(discreetNotice(root)!)).toContain('O lançamento ainda não foi enviado ao servidor. A versão atualizada será enviada sozinha quando a conexão voltar.');
     expect(testState.back).toHaveBeenCalledOnce();
   });
 
@@ -378,7 +412,21 @@ describe('editing a transaction with the offline queue', () => {
     await press(root, 'Receita');
     await press(root, 'Salvar alterações');
 
-    expect(testState.alert).toHaveBeenCalledWith('Sem conexão com o servidor', 'Alterar o tipo do lançamento precisa de internet. Tente novamente quando estiver online.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(discreetNotice(root)).toBeNull();
+    // O bloqueio usa o padrão offline do design system (OfflineNotice inline na tela), sem pop-up nem Modal.
+    expect(noticeModal(root)).toBeNull();
+    const offlineCards = root.container.queryAll(instance => instance.props.accessibilityRole === 'alert' && getTextContent(instance).includes('Sem conexão com o servidor'), { includeSelf: true });
+    expect(offlineCards).toHaveLength(1);
+    const cardText = getTextContent(offlineCards[0]!);
+    expect(cardText).toBe('!Sem conexão com o servidorAlterar o tipo do lançamento precisa de internet. Conecte-se e tente novamente.Verificar conexão');
+    expect(pressables(root, 'Verificar conexão')).toHaveLength(1);
+    // O cartão aparece dentro do formulário, antes do botão de salvar: não cobre nem tranca a tela.
+    const all = root.container.queryAll(() => true, { includeSelf: true });
+    const cardIndex = all.findIndex(node => node.props.accessibilityRole === 'alert' && getTextContent(node).includes('Sem conexão com o servidor'));
+    const saveIndex = all.findIndex(node => node.type === 'Pressable' && getTextContent(node) === 'Salvar alterações');
+    expect(cardIndex).toBeGreaterThan(0);
+    expect(cardIndex).toBeLessThan(saveIndex);
     expect(testState.offline.submitUpdate).not.toHaveBeenCalled();
     expect(writes()).toHaveLength(0);
     expect(testState.back).not.toHaveBeenCalled();
@@ -412,7 +460,23 @@ describe('editing a transaction with the offline queue', () => {
 
     await type(root, 'Descrição', 'Mercado');
     await press(root, 'Salvar alterações');
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível salvar', 'O servidor não aceitou a alteração. Confira os dados e toque em Descartar.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeText(root)).toContain('Não foi possível salvar');
+    expect(noticeText(root)).toContain('O servidor não aceitou a alteração. Confira os dados e toque em Descartar.');
     expect(testState.back).not.toHaveBeenCalled();
+  });
+
+  it('shows the field validation in the design-system dialog instead of a native pop-up', async () => {
+    const root = await renderScreen();
+    await type(root, 'Descrição', '');
+    await press(root, 'Salvar alterações');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(discreetNotice(root)).toBeNull();
+    expect(noticeText(root)).toContain('Revise os dados');
+    expect(noticeText(root)).toContain('Informe descrição, valor positivo e uma data válida (dd/mm/aaaa).');
+    expect(testState.offline.submitUpdate).not.toHaveBeenCalled();
+    expect(testState.back).not.toHaveBeenCalled();
+    await press(root, 'Entendi');
+    expect(noticeModal(root)).toBeNull();
   });
 });

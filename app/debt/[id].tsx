@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router, useLocalSearchParams, Redirect } from 'expo-router';
 
-import { OfflineNotice } from '@/components/OfflineNotice';
+import { useDiscreetNotice } from '@/components/DiscreetNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { createPayment, getDebt, getDebtPayments, type Debt, type Payment } from '@/core/api/debts-api';
@@ -10,7 +12,6 @@ import { useAuth } from '@/core/auth/auth-context';
 import { localDate } from '@/core/finance/month';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -26,6 +27,9 @@ export default function DebtDetail() {
   const [debt, setDebt] = useState<Debt | null>(null);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(true);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const discreetNotice = useDiscreetNotice();
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
   const load = useCallback(async (force = false) => {
@@ -41,11 +45,11 @@ export default function DebtDetail() {
       setPayments(nextPayments);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) Alert.alert('Não foi possível abrir a dívida', 'Tente novamente.');
+      if (!offlineRef.current) showNotice('Não foi possível abrir a dívida', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest, id]);
+  }, [authorizedRequest, id, showNotice]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -63,15 +67,15 @@ export default function DebtDetail() {
 
   async function pay(shareId: string, remaining: number | string) {
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('registrar o pagamento'));
+      blockOffline('registrar o pagamento');
       return;
     }
     try {
       await authorizedRequest(token => createPayment(token, id, shareId, { amount: Number(remaining), paymentDate: localDate(), note: null }));
-      Alert.alert('Pagamento registrado', 'O pagamento foi enviado para confirmação quando necessário.');
+      discreetNotice.show('Pagamento registrado', 'O pagamento foi enviado para confirmação quando necessário.');
       void load();
     } catch {
-      Alert.alert('Não foi possível registrar', 'Tente novamente.');
+      showNotice('Não foi possível registrar', 'Tente novamente.');
     }
   }
 
@@ -82,7 +86,8 @@ export default function DebtDetail() {
       <Screen>
         <Pressable onPress={() => router.back()}><Text style={[s.back, { color: colors.primary }]}>‹ Voltar</Text></Pressable>
         <Text style={[s.title, { color: colors.text }]}>Dívida</Text>
-        <OfflineNotice message="abrir dívidas e registrar pagamentos" onRetry={retry} />
+        <OfflineNotice message={offlineAction ?? 'abrir dívidas e registrar pagamentos'} onRetry={retry} />
+        <NoticeDialog notice={notice} onClose={closeNotice} />
       </Screen>
     );
   }
@@ -123,6 +128,7 @@ export default function DebtDetail() {
           </View>
         </View>
       )) : <Text style={[s.muted, { color: colors.textMuted }]}>Ainda não há pagamentos registrados.</Text>}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

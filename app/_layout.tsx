@@ -4,6 +4,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { useEffect } from 'react';
 import 'react-native-reanimated';
 
+import { NoticeProvider } from '@/components/DiscreetNotice';
 import { AuthProvider } from '@/core/auth/auth-context';
 import { PushRegistration } from '@/core/notifications/push-registration';
 import { OfflineProvider } from '@/core/offline/offline-context';
@@ -28,18 +29,20 @@ export default function RootLayout() {
       <RefreshProvider>
         <OfflineProvider>
           <PushRegistration />
-          <Stack screenOptions={{ headerShown: false }}>
-            <Stack.Screen name="login" />
-            <Stack.Screen name="register" />
-            <Stack.Screen name="forgot-password" />
-            <Stack.Screen name="(tabs)" />
-            <Stack.Screen name="create" options={{ presentation: 'modal' }} />
-            <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
-            <Stack.Screen name="debt/[id]" />
-            <Stack.Screen name="group/[id]" />
-            <Stack.Screen name="settlement" />
-            <Stack.Screen name="transaction-edit" />
-          </Stack>
+          <NoticeProvider>
+            <Stack screenOptions={{ headerShown: false }}>
+              <Stack.Screen name="login" />
+              <Stack.Screen name="register" />
+              <Stack.Screen name="forgot-password" />
+              <Stack.Screen name="(tabs)" />
+              <Stack.Screen name="create" options={{ presentation: 'modal' }} />
+              <Stack.Screen name="debt-create" options={{ presentation: 'modal' }} />
+              <Stack.Screen name="debt/[id]" />
+              <Stack.Screen name="group/[id]" />
+              <Stack.Screen name="settlement" />
+              <Stack.Screen name="transaction-edit" />
+            </Stack>
+          </NoticeProvider>
         </OfflineProvider>
       </RefreshProvider>
     </AuthProvider>

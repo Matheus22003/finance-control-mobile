@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import CreateScreen from '@/app/create';
+import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import { createExpense, createIncome } from '@/core/api/finance-api';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
 import { OfflineSubmitError } from '@/core/offline/context';
@@ -43,6 +45,7 @@ vi.mock('react-native', async () => {
 
   return {
     ActivityIndicator: host('ActivityIndicator'),
+    Modal: host('Modal'),
     Alert: { alert: testState.alert },
     Pressable: host('Pressable'),
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
@@ -122,11 +125,27 @@ async function press(root: Root, name: string) {
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<CreateScreen />);
+    root.render(<SafeAreaProvider><NoticeProvider><CreateScreen /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);
   return root;
+}
+
+/** Diálogo de aviso do design system aberto (o Modal renderizado na árvore), ou null. */
+function noticeModal(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true })[0] ?? null;
+}
+
+/** Aviso discreto não bloqueante (faixa flutuante), ou null. */
+function discreetNotice(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.props.testID === 'aviso-discreto', { includeSelf: true })[0] ?? null;
+}
+
+/** Texto do diálogo de aviso aberto. */
+function noticeText(root: Root): string {
+  const modal = noticeModal(root);
+  return modal ? getTextContent(modal) : '';
 }
 
 function json(body: unknown, status = 200) {
@@ -197,7 +216,10 @@ describe('new transaction screen', () => {
     expect(JSON.parse(String((posts[0]![1] as RequestInit).body)).transactionDate).toBe('2026-06-20');
     expect(((posts[0]![1] as RequestInit).headers as Headers).get('Idempotency-Key')).toBe('uuid-1');
     expect(testState.replace).toHaveBeenCalledWith('/finances');
+    // Nada de diálogo nativo nem de aviso: o salvamento online seguiu normal.
     expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).toBeNull();
+    expect(discreetNotice(root)).toBeNull();
   });
 
   it('refuses an impossible date without calling the API', async () => {
@@ -211,7 +233,18 @@ describe('new transaction screen', () => {
 
     expect(testState.submitCreate).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0);
-    expect(testState.alert).toHaveBeenCalledWith('Revise a data', 'Informe uma data válida no formato dd/mm/aaaa.');
+    // Validação no design system: cartão de aviso com o texto, botão Entendi e nada de pop-up nativo.
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).not.toBeNull();
+    expect(noticeText(root)).toContain('Revise a data');
+    expect(noticeText(root)).toContain('Informe uma data válida no formato dd/mm/aaaa.');
+    expect(noticeModal(root)!.props.accessibilityRole).toBeUndefined();
+    const card = root.container.queryAll(instance => instance.props.accessibilityRole === 'alert' && instance.props.accessibilityViewIsModal === true, { includeSelf: true });
+    expect(card).toHaveLength(1);
+    expect(getTextContent(card[0]!)).toContain('Revise a data');
+    await press(root, 'Entendi');
+    expect(noticeModal(root)).toBeNull();
+    expect(testState.submitCreate).not.toHaveBeenCalled();
   });
 
   it('sends the chosen category code even though the chip reads in Portuguese', async () => {
@@ -230,7 +263,7 @@ describe('new transaction screen', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('submits income without a category and tells the person when the entry was saved on the device only', async () => {
+  it('submits income without a category and shows the discreet design-system notice (no native dialog, no OK) when the entry was saved on the device only', async () => {
     testState.submitCreate.mockResolvedValue('queued');
     const root = await renderScreen();
 
@@ -242,8 +275,26 @@ describe('new transaction screen', () => {
     const [resource, payload] = testState.submitCreate.mock.calls[0]! as [string, Record<string, unknown>];
     expect(resource).toBe('income');
     expect(payload).toEqual({ description: 'Freela ficticio', amount: 1500.5, transactionDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
-    expect(testState.alert).toHaveBeenCalledWith('Salvo no aparelho', 'Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.');
+    // O aviso é o componente do design system, não o Alert nativo.
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeModal(root)).toBeNull();
+    const band = discreetNotice(root);
+    expect(band).not.toBeNull();
+    const bandText = getTextContent(band!);
+    expect(bandText).toContain('Salvo no aparelho');
+    expect(bandText).toContain('Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.');
+    // Não bloqueante: a faixa não é um Modal (não trava a tela), o host deixa os toques passarem
+    // para fora do cartão (box-none), é anunciada em voz educada e tem só o botão opcional de fechar.
+    expect(band!.type).not.toBe('Modal');
+    expect(root.container.queryAll(instance => instance.props.pointerEvents === 'box-none' && getTextContent(instance).includes('Salvo no aparelho'), { includeSelf: true }).length).toBeGreaterThanOrEqual(1);
+    const polite = root.container.queryAll(instance => instance.props.accessibilityLiveRegion === 'polite' && getTextContent(instance).includes('Salvo no aparelho'), { includeSelf: true });
+    expect(polite).toHaveLength(1);
+    expect(bandText).not.toContain('Entendi');
+    // O app segue para Finanças (o aviso vive no layout raiz, fora da rota).
     expect(testState.replace).toHaveBeenCalledWith('/finances');
+    // Pode ser dispensado sem esperar o tempo: o botão Fechar some com a faixa.
+    await press(root, 'Fechar aviso');
+    expect(discreetNotice(root)).toBeNull();
   });
 
   it('shows the reason and stays on the form when the server refuses the entry', async () => {
@@ -254,8 +305,15 @@ describe('new transaction screen', () => {
     await type(root, 'Descrição', 'Mercado');
     await press(root, 'Salvar lançamento');
 
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível salvar', 'O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(discreetNotice(root)).toBeNull();
+    expect(noticeText(root)).toContain('Não foi possível salvar');
+    expect(noticeText(root)).toContain('O servidor não aceitou este lançamento. Confira os dados e toque em Descartar.');
     expect(testState.replace).not.toHaveBeenCalled();
+    // O formulário continua ali para corrigir; o cartão fecha no Entendi.
+    expect(input(root, 'Descrição').props.value).toBe('Mercado');
+    await press(root, 'Entendi');
+    expect(noticeModal(root)).toBeNull();
   });
 
   it('shows a generic message for an unexpected failure', async () => {
@@ -266,6 +324,22 @@ describe('new transaction screen', () => {
     await type(root, 'Descrição', 'Mercado');
     await press(root, 'Salvar lançamento');
 
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível salvar', 'O lançamento não foi criado. Tente novamente.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeText(root)).toContain('Não foi possível salvar');
+    expect(noticeText(root)).toContain('O lançamento não foi criado. Tente novamente.');
+    expect(noticeModal(root)).not.toBeNull();
+  });
+
+  it('shows the required-fields validation in the design-system dialog and keeps the form untouched', async () => {
+    const root = await renderScreen();
+    await press(root, 'Salvar lançamento');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeText(root)).toContain('Revise o lançamento');
+    expect(noticeText(root)).toContain('Informe uma descrição e um valor maior que zero.');
+    expect(testState.submitCreate).not.toHaveBeenCalled();
+    await press(root, 'Entendi');
+    expect(noticeModal(root)).toBeNull();
+    // O cartão de aviso fica no fim da tela, sobre a folha do formulário, sem removê-la.
+    expect(getAllText(root)).toContain('Novo lançamento');
   });
 });

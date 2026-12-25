@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
 import { Brand } from '@/components/Brand';
-import { OfflineNotice } from '@/components/OfflineNotice';
+import { useDiscreetNotice } from '@/components/DiscreetNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { createGroup, getFriends, getGroups, sendFriendRequest, type Friend, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -24,6 +25,9 @@ export default function Friends() {
   const [email, setEmail] = useState('');
   const [groupName, setGroupName] = useState('');
   const [loading, setLoading] = useState(true);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const discreetNotice = useDiscreetNotice();
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
   const load = useCallback(async (force = false) => {
@@ -40,11 +44,11 @@ export default function Friends() {
       setGroups(g);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) Alert.alert('Não foi possível carregar', 'Tente novamente.');
+      if (!offlineRef.current) showNotice('Não foi possível carregar', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest]);
+  }, [authorizedRequest, showNotice]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -63,22 +67,22 @@ export default function Friends() {
   async function invite() {
     if (!email.trim()) return;
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('enviar um convite de amizade'));
+      blockOffline('enviar um convite de amizade');
       return;
     }
     try {
       await authorizedRequest(t => sendFriendRequest(t, email.trim()));
       setEmail('');
-      Alert.alert('Convite enviado', 'A pessoa receberá uma solicitação de amizade.');
+      discreetNotice.show('Convite enviado', 'A pessoa receberá uma solicitação de amizade.');
     } catch {
-      Alert.alert('Não foi possível convidar', 'Confira o e-mail e tente novamente.');
+      showNotice('Não foi possível convidar', 'Confira o e-mail e tente novamente.');
     }
   }
 
   async function makeGroup() {
     if (!groupName.trim()) return;
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('criar um grupo'));
+      blockOffline('criar um grupo');
       return;
     }
     try {
@@ -86,7 +90,7 @@ export default function Friends() {
       setGroupName('');
       void load();
     } catch {
-      Alert.alert('Não foi possível criar grupo', 'Tente novamente.');
+      showNotice('Não foi possível criar grupo', 'Tente novamente.');
     }
   }
 
@@ -100,7 +104,7 @@ export default function Friends() {
     >
       <Brand />
       <Text style={[s.title, { color: c.text }]}>Amigos e grupos</Text>
-      {blocked ? <OfflineNotice message="ver amigos, convidar pessoas e criar grupos" onRetry={retry} /> : null}
+      {blocked ? <OfflineNotice message={offlineAction ?? 'ver amigos, convidar pessoas e criar grupos'} onRetry={retry} /> : null}
       <View style={[s.card, { backgroundColor: c.surface, borderColor: c.border }]}>
         <Text style={[s.section, { color: c.text }]}>Convidar amigo</Text>
         <TextInput value={email} onChangeText={setEmail} editable={!blocked} autoCapitalize="none" keyboardType="email-address" placeholder="email@exemplo.com" placeholderTextColor={c.textMuted} style={[s.input, { borderColor: c.border, color: c.text }, blocked && s.disabled]} />
@@ -135,6 +139,7 @@ export default function Friends() {
           <Text style={{ color: c.primary, fontFamily: 'Inter_800ExtraBold', fontSize: 20 }}>›</Text>
         </Pressable>
       ))}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

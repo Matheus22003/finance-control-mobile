@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Redirect, router } from 'expo-router';
 
+import { useDiscreetNotice } from '@/components/DiscreetNotice';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { Screen } from '@/components/Screen';
 import { DateField } from '@/components/DateField';
 import { useColorScheme } from '@/components/useColorScheme';
@@ -23,16 +25,18 @@ export default function Create() {
   const [category, setCategory] = useState('FOOD');
   const [date, setDate] = useState(todayBr);
   const [saving, setSaving] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const discreetNotice = useDiscreetNotice();
 
   async function save() {
     const parsedAmount = Number(amount.replace(',', '.'));
     const transactionDate = brDateToIso(date);
     if (!description.trim() || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      Alert.alert('Revise o lançamento', 'Informe uma descrição e um valor maior que zero.');
+      showNotice('Revise o lançamento', 'Informe uma descrição e um valor maior que zero.');
       return;
     }
     if (!transactionDate) {
-      Alert.alert('Revise a data', 'Informe uma data válida no formato dd/mm/aaaa.');
+      showNotice('Revise a data', 'Informe uma data válida no formato dd/mm/aaaa.');
       return;
     }
     setSaving(true);
@@ -43,7 +47,8 @@ export default function Create() {
         : { description: description.trim(), amount: parsedAmount, transactionDate, category };
       const result = await offline.submitCreate(resource, payload);
       if (result === 'queued') {
-        Alert.alert(
+        // O lançamento já está salvo na fila: avisa no design system, sem travar a tela, e segue para Finanças.
+        discreetNotice.show(
           'Salvo no aparelho',
           'Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.',
         );
@@ -51,14 +56,14 @@ export default function Create() {
       router.replace('/finances');
     } catch (error) {
       const message = error instanceof OfflineSubmitError ? error.message : 'O lançamento não foi criado. Tente novamente.';
-      Alert.alert('Não foi possível salvar', message);
+      showNotice('Não foi possível salvar', message);
     } finally { setSaving(false); }
   }
 
   if (isRestoring) return null;
   if (!accessToken) return <Redirect href="/login" />;
 
-  return <Screen><Pressable onPress={() => router.back()}><Text style={{ fontFamily: 'Inter_700Bold', color: colors.primary }}>‹ Voltar</Text></Pressable><Text style={[styles.title, { color: colors.text }]}>Novo lançamento</Text><View style={[styles.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}><View style={styles.types}>{(['Despesa', 'Receita'] as const).map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={value} accessibilityState={{ selected: kind === value }} onPress={() => setKind(value)} style={[styles.type, { backgroundColor: kind === value ? colors.primary : colors.surfaceMuted }]}><Text style={{ fontFamily: 'Inter_700Bold', color: kind === value ? '#fff' : colors.text }}>{value}</Text></Pressable>)}</View><Field label="Valor" value={amount} onChangeText={setAmount} placeholder="0,00" keyboardType="decimal-pad" colors={colors} /><Field label="Descrição" value={description} onChangeText={setDescription} placeholder="Ex.: Mercado da semana" colors={colors} /><DateField label="Data" value={date} onChangeText={setDate} colors={colors} editable={!saving} />{kind === 'Despesa' ? <><Text style={[styles.label, { color: colors.textMuted }]}>Categoria</Text><View style={styles.categories}>{categories.map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={categoryLabel(value)} accessibilityState={{ selected: category === value }} onPress={() => setCategory(value)} style={[styles.category, { backgroundColor: category === value ? colors.primary : colors.primarySoft }]}><Text style={{ fontFamily: 'Inter_700Bold', fontSize: 12, color: category === value ? '#fff' : colors.primary }}>{categoryLabel(value)}</Text></Pressable>)}</View></> : null}<Pressable accessibilityRole="button" accessibilityLabel="Salvar lançamento" disabled={saving} onPress={() => void save()} style={[styles.save, { backgroundColor: colors.primary }, saving && styles.disabled]}>{saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.saveText}>Salvar lançamento</Text>}</Pressable></View></Screen>;
+  return <Screen><Pressable onPress={() => router.back()}><Text style={{ fontFamily: 'Inter_700Bold', color: colors.primary }}>‹ Voltar</Text></Pressable><Text style={[styles.title, { color: colors.text }]}>Novo lançamento</Text><View style={[styles.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}><View style={styles.types}>{(['Despesa', 'Receita'] as const).map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={value} accessibilityState={{ selected: kind === value }} onPress={() => setKind(value)} style={[styles.type, { backgroundColor: kind === value ? colors.primary : colors.surfaceMuted }]}><Text style={{ fontFamily: 'Inter_700Bold', color: kind === value ? '#fff' : colors.text }}>{value}</Text></Pressable>)}</View><Field label="Valor" value={amount} onChangeText={setAmount} placeholder="0,00" keyboardType="decimal-pad" colors={colors} /><Field label="Descrição" value={description} onChangeText={setDescription} placeholder="Ex.: Mercado da semana" colors={colors} /><DateField label="Data" value={date} onChangeText={setDate} colors={colors} editable={!saving} />{kind === 'Despesa' ? <><Text style={[styles.label, { color: colors.textMuted }]}>Categoria</Text><View style={styles.categories}>{categories.map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={categoryLabel(value)} accessibilityState={{ selected: category === value }} onPress={() => setCategory(value)} style={[styles.category, { backgroundColor: category === value ? colors.primary : colors.primarySoft }]}><Text style={{ fontFamily: 'Inter_700Bold', fontSize: 12, color: category === value ? '#fff' : colors.primary }}>{categoryLabel(value)}</Text></Pressable>)}</View></> : null}<Pressable accessibilityRole="button" accessibilityLabel="Salvar lançamento" disabled={saving} onPress={() => void save()} style={[styles.save, { backgroundColor: colors.primary }, saving && styles.disabled]}>{saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.saveText}>Salvar lançamento</Text>}</Pressable></View><NoticeDialog notice={notice} onClose={closeNotice} /></Screen>;
 }
 function Field({ label, colors, ...props }: { label: string; colors: typeof palette.light } & React.ComponentProps<typeof TextInput>) { return <View style={{ gap: 6 }}><Text style={[styles.label, { color: colors.textMuted }]}>{label}</Text><TextInput {...props} accessibilityLabel={props.accessibilityLabel ?? label} placeholderTextColor={colors.textMuted} style={[styles.input, { borderColor: colors.border, color: colors.text }]} /></View>; }
 const styles = StyleSheet.create({ title: { fontFamily: 'Inter_800ExtraBold', fontSize: 28, letterSpacing: -.8 }, sheet: { borderWidth: 1, borderRadius: radius.card, gap: 16, padding: 18 }, types: { flexDirection: 'row', gap: 8 }, type: { flex: 1, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: radius.control }, label: { fontFamily: 'Inter_700Bold', fontSize: 13 }, input: { minHeight: 50, borderWidth: 1, borderRadius: radius.control, paddingHorizontal: 14, fontFamily: 'Inter_400Regular', fontSize: 16 }, categories: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 }, category: { borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 8 }, save: { minHeight: 52, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center', marginTop: 4 }, saveText: { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 16 }, disabled: { opacity: .6 } });

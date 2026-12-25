@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
 import { Brand } from '@/components/Brand';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { ConflictDialog } from '@/components/ConflictDialog';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { addContribution, createGoal, createRecurring, deleteBudget, deleteExpense, deleteGoal, deleteIncome, deleteRecurring, getBudget, getCashFlowProjection, getGoals, getRecurring, getTransactions, isExpense, setBudget, updateRecurring, type CashFlowProjection, type Expense, type FinancialGoal, type Income, type MonthlyBudget, type RecurringTransaction } from '@/core/api/finance-api';
@@ -82,6 +83,7 @@ export default function Finances() {
   const guardUntilRef = useRef<number | null>(null);
   const announcedFailures = useRef<Set<string> | null>(null);
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
   const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
   const itemsRef = useRef(offline.items);
   itemsRef.current = offline.items;
@@ -129,10 +131,10 @@ export default function Finances() {
     if (recurringResult.status === 'fulfilled') setRecurring(recurringResult.value);
     if (projectionResult.status === 'fulfilled') setProjection(projectionResult.value);
     if (transactions.status === 'rejected' && onlineRef.current) {
-      Alert.alert('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
+      showNotice('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
     }
     setLoading(false);
-  }, [authorizedRequest, selectedMonth]);
+  }, [authorizedRequest, selectedMonth, showNotice]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useScreenRefresh(load, selectedMonth);
   // As linhas do mês vêm de `entries` + fila: remoção pendente/enviando já não desenha a linha
@@ -194,11 +196,11 @@ export default function Finances() {
     const reason = first.error ?? (first.op === 'delete'
       ? 'A remoção ainda não foi confirmada. Verifique a conexão: o app atualiza a lista sozinho.'
       : 'A operação continua guardada neste aparelho. Verifique a conexão e tente novamente.');
-    Alert.alert(
+    showNotice(
       first.op === 'delete' ? 'Não foi possível remover o lançamento' : first.op === 'update' ? 'Não foi possível salvar a alteração' : 'Não foi possível sincronizar o lançamento',
       first.op === 'delete' ? `${first.summary.description}: ${reason}` : reason,
     );
-  }, [offline.items, conflictTarget]);
+  }, [offline.items, conflictTarget, showNotice]);
   // Remoção que ficou "não sincronizou" sem confirmação (resposta perdida): a fila reconsulta o
   // servidor; se o item já não existe lá, a remoção é confirmada e sai da fila. Se continuar
   // existindo, a linha segue com o selo "não sincronizou" e o texto do erro. A tela relê o mês
@@ -345,20 +347,20 @@ export default function Finances() {
         setTimeout(() => {
           if (!mounted.current) return;
           if (itemsRef.current.some(item => item.op === 'delete' && item.serverId === id && item.status === 'failed')) return;
-          Alert.alert('Não foi possível remover o lançamento', `${entry.description}: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.`);
+          showNotice('Não foi possível remover o lançamento', `${entry.description}: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.`);
         }, 0);
       }
     })();
   }
 
-  async function saveBudget() { const amount = Number(budgetAmount.replace(/\./g, '').replace(',', '.')); if (!amount || amount < 0) return Alert.alert('Valor inválido', 'Informe um limite maior ou igual a zero.'); setSaving(true); try { await authorizedRequest(token => setBudget(token, budgetCategory, amount, selectedMonth)); setBudgetAmount(''); await load(); } catch { Alert.alert('Não foi possível salvar o orçamento', 'Tente novamente.'); } finally { setSaving(false); } }
-  async function saveGoal() { const amount = Number(goalAmount.replace(/\./g, '').replace(',', '.')); if (!goalName.trim() || !amount || amount <= 0) return Alert.alert('Meta incompleta', 'Informe nome e valor da meta.'); setSaving(true); try { const targetDate = `${new Date().getFullYear() + 1}-12-31`; await authorizedRequest(token => createGoal(token, { name: goalName.trim(), targetAmount: amount, currentAmount: 0, targetDate })); setGoalName(''); setGoalAmount(''); await load(); } catch { Alert.alert('Não foi possível criar a meta', 'Tente novamente.'); } finally { setSaving(false); } }
-  async function saveRecurring() { const amount = Number(recurringAmount.replace(/\./g, '').replace(',', '.')); if (!recurringDescription.trim() || !amount || amount <= 0) return Alert.alert('Recorrência incompleta', 'Informe descrição e valor.'); setSaving(true); try { await authorizedRequest(token => createRecurring(token, { kind: 'EXPENSE', description: recurringDescription.trim(), amount, category: 'OTHER', frequency: 'MONTHLY', startDate: `${selectedMonth}-01`, endDate: null })); setRecurringDescription(''); setRecurringAmount(''); await load(); } catch { Alert.alert('Não foi possível criar a recorrência', 'Tente novamente.'); } finally { setSaving(false); } }
-  async function contribute(goal: FinancialGoal) { const amount = Number(goal.requiredMonthlyContribution); if (!amount || amount <= 0) return Alert.alert('Meta concluída', 'Esta meta não precisa de novo aporte.'); try { await authorizedRequest(token => addContribution(token, goal.id, { amount, contributionDate: localDate(), note: 'Aporte mobile' })); await load(); } catch { Alert.alert('Não foi possível registrar o aporte', 'Tente novamente.'); } }
-  async function deleteCategoryBudget(category: string) { try { await authorizedRequest(token => deleteBudget(token, category, selectedMonth)); await load(); } catch { Alert.alert('Não foi possível remover o orçamento', 'Tente novamente.'); } }
-  async function removeGoal(goal: FinancialGoal) { try { await authorizedRequest(token => deleteGoal(token, goal.id)); await load(); } catch { Alert.alert('Não foi possível remover a meta', 'Tente novamente.'); } }
-  async function toggleRecurring(item: RecurringTransaction) { try { await authorizedRequest(token => updateRecurring(token, item.id, { description: item.description, amount: Number(item.amount), category: item.category, endDate: item.endDate, active: !item.active })); await load(); } catch { Alert.alert('Não foi possível atualizar a recorrência', 'Tente novamente.'); } }
-  async function removeRecurring(item: RecurringTransaction) { try { await authorizedRequest(token => deleteRecurring(token, item.id)); await load(); } catch { Alert.alert('Não foi possível remover a recorrência', 'Tente novamente.'); } }
+  async function saveBudget() { const amount = Number(budgetAmount.replace(/\./g, '').replace(',', '.')); if (!amount || amount < 0) return showNotice('Valor inválido', 'Informe um limite maior ou igual a zero.'); setSaving(true); try { await authorizedRequest(token => setBudget(token, budgetCategory, amount, selectedMonth)); setBudgetAmount(''); await load(); } catch { showNotice('Não foi possível salvar o orçamento', 'Tente novamente.'); } finally { setSaving(false); } }
+  async function saveGoal() { const amount = Number(goalAmount.replace(/\./g, '').replace(',', '.')); if (!goalName.trim() || !amount || amount <= 0) return showNotice('Meta incompleta', 'Informe nome e valor da meta.'); setSaving(true); try { const targetDate = `${new Date().getFullYear() + 1}-12-31`; await authorizedRequest(token => createGoal(token, { name: goalName.trim(), targetAmount: amount, currentAmount: 0, targetDate })); setGoalName(''); setGoalAmount(''); await load(); } catch { showNotice('Não foi possível criar a meta', 'Tente novamente.'); } finally { setSaving(false); } }
+  async function saveRecurring() { const amount = Number(recurringAmount.replace(/\./g, '').replace(',', '.')); if (!recurringDescription.trim() || !amount || amount <= 0) return showNotice('Recorrência incompleta', 'Informe descrição e valor.'); setSaving(true); try { await authorizedRequest(token => createRecurring(token, { kind: 'EXPENSE', description: recurringDescription.trim(), amount, category: 'OTHER', frequency: 'MONTHLY', startDate: `${selectedMonth}-01`, endDate: null })); setRecurringDescription(''); setRecurringAmount(''); await load(); } catch { showNotice('Não foi possível criar a recorrência', 'Tente novamente.'); } finally { setSaving(false); } }
+  async function contribute(goal: FinancialGoal) { const amount = Number(goal.requiredMonthlyContribution); if (!amount || amount <= 0) return showNotice('Meta concluída', 'Esta meta não precisa de novo aporte.', 'info'); try { await authorizedRequest(token => addContribution(token, goal.id, { amount, contributionDate: localDate(), note: 'Aporte mobile' })); await load(); } catch { showNotice('Não foi possível registrar o aporte', 'Tente novamente.'); } }
+  async function deleteCategoryBudget(category: string) { try { await authorizedRequest(token => deleteBudget(token, category, selectedMonth)); await load(); } catch { showNotice('Não foi possível remover o orçamento', 'Tente novamente.'); } }
+  async function removeGoal(goal: FinancialGoal) { try { await authorizedRequest(token => deleteGoal(token, goal.id)); await load(); } catch { showNotice('Não foi possível remover a meta', 'Tente novamente.'); } }
+  async function toggleRecurring(item: RecurringTransaction) { try { await authorizedRequest(token => updateRecurring(token, item.id, { description: item.description, amount: Number(item.amount), category: item.category, endDate: item.endDate, active: !item.active })); await load(); } catch { showNotice('Não foi possível atualizar a recorrência', 'Tente novamente.'); } }
+  async function removeRecurring(item: RecurringTransaction) { try { await authorizedRequest(token => deleteRecurring(token, item.id)); await load(); } catch { showNotice('Não foi possível remover a recorrência', 'Tente novamente.'); } }
 
   return <Screen refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <Brand /><View><Text style={[s.title, { color: colors.text }]}>Planejamento</Text><Text style={[s.muted, { color: colors.textMuted }]}>Orçamento, metas e futuro financeiro em um só lugar.</Text></View>
@@ -412,6 +414,7 @@ export default function Finances() {
       onChoose={resolveConflict}
       onClose={() => setConflictTarget(null)}
     />
+    <NoticeDialog notice={notice} onClose={closeNotice} />
   </Screen>;
 }
 function SectionTitle({ title, colors }: { title: string; colors: typeof palette.light }) { return <Text style={[s.section, { color: colors.text }]}>{title}</Text>; }

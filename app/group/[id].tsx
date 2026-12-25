@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { addGroupMember, getFriends, getGroup, removeGroupMember, type Friend, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
-import { OfflineNotice } from '@/components/OfflineNotice';
 import { useOffline } from '@/core/offline/context';
-import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -23,6 +23,8 @@ export default function GroupDetail() {
   const [friends, setFriends] = useState<Friend[]>([]);
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
+  const [offlineAction, blockOffline] = useOfflineGate(offline.offline);
   const mounted = useRef(true);
   const loadRequestId = useRef(0);
 
@@ -42,11 +44,11 @@ export default function GroupDetail() {
       setFriends(nextFriends);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) Alert.alert('Não foi possível abrir o grupo', 'Tente novamente.');
+      if (!offlineRef.current) showNotice('Não foi possível abrir o grupo', 'Tente novamente.');
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [authorizedRequest, id]);
+  }, [authorizedRequest, id, showNotice]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -69,7 +71,7 @@ export default function GroupDetail() {
 
   async function run(action: () => Promise<unknown>) {
     if (offline.offline) {
-      Alert.alert(OFFLINE_TITLE, offlineGuidance('alterar os membros do grupo'));
+      blockOffline('alterar os membros do grupo');
       return;
     }
     setWorking(true);
@@ -77,7 +79,7 @@ export default function GroupDetail() {
       await action();
       await load();
     } catch {
-      Alert.alert('Não foi possível concluir', 'Tente novamente.');
+      showNotice('Não foi possível concluir', 'Tente novamente.');
     } finally {
       setWorking(false);
     }
@@ -92,7 +94,7 @@ export default function GroupDetail() {
         <Text style={[s.back, { color: colors.primary }]}>‹ Voltar</Text>
       </Pressable>
 
-      {offline.offline ? <OfflineNotice message="ver o grupo e alterar os membros" onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : group ? (
+      {offline.offline ? <OfflineNotice message={offlineAction ?? 'ver o grupo e alterar os membros'} onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : group ? (
         <>
           <View>
             <Text style={[s.title, { color: colors.text }]}>{group.name}</Text>
@@ -157,6 +159,7 @@ export default function GroupDetail() {
       ) : (
         <Text style={[s.muted, { color: colors.textMuted }]}>Grupo indisponível.</Text>
       )}
+      <NoticeDialog notice={notice} onClose={closeNotice} />
     </Screen>
   );
 }

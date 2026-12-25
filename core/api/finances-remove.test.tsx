@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import FinancesScreen from '@/app/(tabs)/finances';
+import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 import type { OfflineItem } from '@/core/offline/types';
@@ -227,10 +229,33 @@ function expenseReads() {
   return fetchMock.mock.calls.filter(([url, init]) => String(url).includes('/finance/expenses') && ((init as RequestInit | undefined)?.method ?? 'GET') === 'GET');
 }
 
+/** Diálogo de aviso do design system aberto (Modal visível com o botão Entendi), ou null. */
+function noticeDialog(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true && getTextContent(instance).includes('Entendi'), { includeSelf: true })[0] ?? null;
+}
+
+/** Texto do diálogo de aviso aberto (vazio quando não há diálogo). */
+function noticeText(root: Root): string {
+  const modal = noticeDialog(root);
+  return modal ? getTextContent(modal) : '';
+}
+
+/** Aviso de remoção que falhou: um único cartão do design system com título + motivo (nomeando o item). */
+function expectRemovalNotice(root: Root, expectedMessage: string) {
+  expect(testState.alert).not.toHaveBeenCalled();
+  // Só UM cartão de aviso visível (o diálogo do design system), nada de pop-up nativo nem dois avisos.
+  const visibleModals = root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true });
+  expect(visibleModals).toHaveLength(1);
+  const card = root.container.queryAll(instance => instance.props.accessibilityRole === 'alert' && instance.props.accessibilityViewIsModal === true && getTextContent(instance).includes('Entendi'), { includeSelf: true });
+  expect(card).toHaveLength(1);
+  expect(card[0]!.props.accessibilityLiveRegion).toBeUndefined();
+  expect(getTextContent(card[0]!)).toBe('!N\u00e3o foi poss\u00edvel remover o lan\u00e7amento' + expectedMessage + 'Entendi');
+}
+
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<FinancesScreen />);
+    root.render(<SafeAreaProvider><NoticeProvider><FinancesScreen /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);
@@ -482,8 +507,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     const other = pressables(root, 'Remover Onibus ficticio')[0]!;
     expect(other.props.disabled).toBeUndefined();
     // Um único aviso, em português, com o texto do erro da fila.
-    expect(testState.alert).toHaveBeenCalledOnce();
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', failureMessage);
+    expectRemovalNotice(root, failureMessage);
   });
 
   it('restores the middle item to its exact original place when the server refuses the delete', async () => {
@@ -506,7 +530,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expect(transactionNamesInOrder(root, names)).toEqual(names);
     expect(getAllText(root)).toContain('R$ 153,45');
     expect(getAllText(root)).toContain('não sincronizou');
-    expect(testState.alert).toHaveBeenCalledOnce();
+    expectRemovalNotice(root, `Onibus ficticio: ${failureReason}`);
   });
 
   it('never calls the queue twice when Remover is tapped twice before the screen re-renders, and the neighbor stays intact', async () => {
@@ -681,11 +705,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expect(transactionNamesInOrder(root, names)).toEqual(names);
     expect(getAllText(root)).toContain('Despesas registradas no mês | R$ 133,45');
     expect(getAllText(root)).not.toContain('Despesas registradas no mês | R$ 10,00');
-    expect(testState.alert).toHaveBeenCalledOnce();
-    expect(testState.alert).toHaveBeenCalledWith(
-      'Não foi possível remover o lançamento',
-      'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.',
-    );
+    expectRemovalNotice(root, 'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.');
     // Sem selo de falha e com o botão normal de volta: a fila não registrou nada, então o item volta limpo.
     expect(textOfListWithout(root)).not.toContain('não sincronizou');
     expect(getAllText(root)).not.toContain('Pendências');
@@ -785,8 +805,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
         await flushMicrotasks();
       });
 
-      expect(testState.alert).toHaveBeenCalledOnce();
-      expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', failureMessage);
+      expectRemovalNotice(root, failureMessage);
       expect(getAllText(root)).toContain(formatMonth(previous));
       expect(getAllText(root)).not.toContain(formatMonth(current));
       expect(getAllText(root)).toContain(olderRow.description);
@@ -937,8 +956,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(getAllText(root)).not.toContain('Removendo…');
       expect(getAllText(root)).not.toContain('Removido');
       expect(getAllText(root)).toContain('R$ 153,45');
-      expect(testState.alert).toHaveBeenCalledOnce();
-      expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', failureMessage);
+      expectRemovalNotice(root, failureMessage);
       // A linha que falhou não oferece Editar/Remover na lista: as ações ficam nas Pendências.
       expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
       expect(removeButtons(root)).toHaveLength(2);
@@ -1209,10 +1227,17 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(many.pending).toBe(without.list + 1);
       expect(many.pendingText).toBe(without.list + 1);
       // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar: não cresce o que está
-      // acima da lista. O outro filho a mais é o diálogo de conflito, que abre sozinho quando a
-      // remoção em conflito chega (fica no fim da tela, depois de tudo).
-      expect(many.size).toBe(without.size + 2);
-      expect(kids(root).at(-1)!.type).toBe('Modal');
+      // acima da lista. Os outros filhos a mais ficam todos no fim da tela, depois do orçamento:
+      // o diálogo de conflito (abre sozinho quando a remoção em conflito chega) e o aviso único
+      // do design system para a remoção que falhou (nomeia o lançamento). Nenhum deles entra na
+      // lista nem acima dela: são Modais sobrepostos, fora do empilhamento do mês.
+      expect(many.size).toBe(without.size + 3);
+      const tail = kids(root).slice(-2);
+      expect(tail.map(node => String(node.type))).toEqual(['Modal', 'Modal']);
+      expect(getTextContent(tail[0]!)).toContain('Remoção em conflito');
+      expect(getTextContent(tail[1]!)).toContain('Não foi possível remover o lançamento');
+      expect(getTextContent(tail[1]!)).toContain('Remoto ficticio: O servidor recusou a remoção.');
+      expect(testState.alert).not.toHaveBeenCalled();
       expect(aboveAndList(root)).toEqual(baseline);
       expect(monthRows(root)).toEqual(rowsWithout);
       text = getAllText(root);
@@ -1318,8 +1343,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       // O item volta, o total é restaurado e sai UM aviso em português nomeando o lançamento.
       expect(transactionNamesInOrder(root, ['Mercado ficticio', 'Onibus ficticio'])).toEqual(['Mercado ficticio', 'Onibus ficticio']);
       expect(getAllText(root)).toContain('R$ 133,45');
-      expect(testState.alert).toHaveBeenCalledOnce();
-      expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', 'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.');
+      expectRemovalNotice(root, 'Mercado ficticio: Não foi possível remover agora. O lançamento continua na sua lista; tente de novo.');
       // Nada de selo nem botão travado depois do retorno.
       expect(getAllText(root)).not.toContain('Removendo…');
       expect(getAllText(root)).not.toContain('Removido');
@@ -1335,7 +1359,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
         await flushMicrotasks();
       });
       await act(async () => { await vi.advanceTimersByTimeAsync(15000); await flushMicrotasks(); });
-      expect(testState.alert).toHaveBeenCalledOnce();
+      expectRemovalNotice(root, failureMessage);
       expect(transactionNamesInOrder(root, ['Mercado ficticio', 'Onibus ficticio'])).toEqual(['Mercado ficticio', 'Onibus ficticio']);
       expect(getAllText(root)).toContain('R$ 133,45');
     });
@@ -1524,8 +1548,7 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain('Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
     expect(text).toContain(money(133.45));
     expect(text).not.toContain('Removido');
-    expect(testState.alert).toHaveBeenCalledOnce();
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível remover o lançamento', 'Mercado ficticio: Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
+    expectRemovalNotice(root, 'Mercado ficticio: Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
     // Na lista, a linha com falha não oferece Editar nem Remover de novo; as ações ficam nas Pendências.
     expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
@@ -1533,12 +1556,15 @@ describe('finances list with the offline queue', () => {
     expect(pressables(root, 'Tentar de novo: Remover: Mercado ficticio')).toHaveLength(1);
     expect(pressables(root, 'Descartar: Remover: Mercado ficticio')).toHaveLength(1);
 
-    // Re-render with the same failure does not alert again.
+    // Fechado o aviso, re-renderizar com a mesma falha não abre outro aviso.
+    await press(root, 'Entendi');
+    expect(noticeDialog(root)).toBeNull();
     await act(async () => {
       setOffline({ online: false });
       await flushMicrotasks();
     });
-    expect(testState.alert).toHaveBeenCalledOnce();
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeDialog(root)).toBeNull();
 
     await press(root, 'Tentar de novo: Remover: Mercado ficticio');
     expect(testState.offline.retry).toHaveBeenCalledWith('delete:9');
@@ -1702,9 +1728,15 @@ describe('finances list with the offline queue', () => {
       if (target.includes('/finance/projections/cash-flow')) return json(projection);
       throw new Error('Unexpected request: ' + target);
     });
-    await renderScreen();
+    const root = await renderScreen();
     await act(async () => { await flushMicrotasks(); });
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
+    // O erro de carga vira cartão do design system (o aviso inline do mês continua na lista), sem pop-up nativo.
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeDialog(root)).not.toBeNull();
+    expect(noticeText(root)).toContain('Não foi possível carregar os lançamentos');
+    expect(noticeText(root)).toContain('Tente novamente em instantes.');
+    await press(root, 'Entendi');
+    expect(noticeDialog(root)).toBeNull();
   });
 
   describe('edit conflicts', () => {
@@ -1737,7 +1769,7 @@ describe('finances list with the offline queue', () => {
       expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
       expect(pressables(root, 'Resolver conflito: Alteração: Mercado editado no celular')).toHaveLength(1);
       expect(pressables(root, 'Tentar de novo: Alteração: Mercado editado no celular')).toHaveLength(0);
-      // Conflito já existente ao abrir não dispara alerta nem diálogo por cima da lista.
+      // Conflito já existente ao abrir não dispara aviso nem diálogo por cima da lista.
       expect(testState.alert).not.toHaveBeenCalled();
       expect(text).not.toContain('Alteração em conflito');
     });
@@ -1816,7 +1848,7 @@ describe('finances list with the offline queue', () => {
       expect(text).toContain('Alteração em conflito');
       expect(text).toContain('Mercado editado no celular');
       expect(text).toContain('Mercado ficticio');
-      // Não usa Alert para conflito.
+      // Conflito não vira aviso: abre a comparação.
       expect(testState.alert).not.toHaveBeenCalled();
     });
 
@@ -1982,7 +2014,12 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(all).not.toContain('Nenhum lançamento neste mês.');
     expect(listText(root)).toContain('Não foi possível carregar os lançamentos');
     expect(listText(root)).toContain(`A lista e o total de ${formatMonth(previous)} não puderam ser atualizados agora.`);
-    expect(testState.alert).toHaveBeenCalledWith('Não foi possível carregar os lançamentos', 'Tente novamente em instantes.');
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(noticeDialog(root)).not.toBeNull();
+    expect(noticeText(root)).toContain('Não foi possível carregar os lançamentos');
+    expect(noticeText(root)).toContain('Tente novamente em instantes.');
+    await press(root, 'Entendi');
+    expect(noticeDialog(root)).toBeNull();
 
     // O cartão "Orçamento mensal" também não mostra o gasto do mês anterior (o "terceiro número"
     // do E4): o orçamento de novembro não veio, então é erro claro, não R$ 40,00 nem R$ 0,00.
@@ -2093,15 +2130,26 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     await queueThenLoseResponse();
 
     const text = getAllText(root);
-    expect(testState.alert).toHaveBeenCalledOnce();
-    const [title, message] = testState.alert.mock.calls[0] as [string, string];
-    expect(title).toBe('Não foi possível remover o lançamento');
-    expect(message).toBe('QA B16 Um: Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
-    expect(message).not.toContain('continua na sua lista');
-    // Selo e Pendências usam o mesmo texto honesto.
-    expect(text).toContain('não sincronizou');
+    // Um único aviso, no design system: cartão com o título e o motivo nomeando o lançamento, sem pop-up nativo.
+    const dialog = noticeDialog(root);
+    expect(testState.alert).not.toHaveBeenCalled();
+    expect(dialog).not.toBeNull();
+    const dialogText = noticeText(root);
+    expect(dialogText).toContain('Não foi possível remover o lançamento');
+    expect(dialogText).toContain('QA B16 Um: Não foi possível confirmar se o lançamento foi removido. Verifique a sua conexão: assim que o servidor responder, a lista é atualizada sozinha.');
+    expect(dialogText).not.toContain('continua na sua lista');
+    // Só um cartão de aviso visível: nada de dois avisos para a mesma falha.
+    expect(root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true, { includeSelf: true })).toHaveLength(1);
+    expect(getTextContent(dialog!)).toContain('Entendi');
+    // Selo e Pendências usam o mesmo texto honesto (a lista, fora do cartão de aviso).
+    expect(listText(root)).toContain('não sincronizou');
+    expect(listText(root)).toContain('QA B16 Um');
     expect(text).toContain('Não foi possível confirmar se o lançamento foi removido.');
     expect(text).not.toContain('O lançamento continua na sua lista');
+    // A pessoa fecha o aviso no botão do design system; a tela segue com o selo honesto nas Pendências.
+    await press(root, 'Entendi');
+    expect(noticeDialog(root)).toBeNull();
+    expect(testState.alert).not.toHaveBeenCalled();
 
     // Reconsulta: o servidor já não tem o item (o DELETE chegou e a resposta não). A fila confirma a
     // remoção removendo o item; a tela relê o mês e a linha some, com o total só com o que restou.
