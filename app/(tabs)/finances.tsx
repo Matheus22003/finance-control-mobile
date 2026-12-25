@@ -25,17 +25,14 @@ const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;
 type ConflictTarget = { itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict };
 /**
- * Janela invisível de proteção do "Remover": depois de um toque aceito, por este tempo novo
- * toque em "Remover" de QUALQUER linha é ignorado em silêncio. O item tocado sai da lista no
- * mesmo quadro, então o vizinho sobe para o mesmo pixel; sem a janela, o segundo toque da
- * rajada (≈0,5 s entre eles, último por volta de 2,0–2,5 s) apagaria o lançamento errado
- * quando o servidor responde rápido. 3 s cobre a rajada de cinco toques com folga e é contado
- * no relógio do aparelho, não na resposta do servidor. A guarda é por ref: nenhum estado
- * visual muda, os outros botões continuam parecendo normais e habilitados, e outras ações
- * (mês, Editar, Importar PDF) nunca são engolidas. Passado o tempo, o próximo item volta a
- * ser removível normalmente.
+ * Janela do fusível de posição do "Remover". Depois que uma linha é removida, o vizinho sobe
+ * para a mesma faixa vertical (o mesmo pixel do dedo). Os toques no "Remover" dessa faixa são
+ * absorvidos em silêncio por este tempo, contado do último toque absorvido (rearma a cada um):
+ * uma rajada contínua no mesmo pixel fica absorvida até parar, sem apagar o vizinho; um toque
+ * deliberado depois da pausa passa na hora. Só a faixa liberada é protegida: qualquer outra
+ * linha, em outra faixa, é sempre imediata. Nenhum botão muda de aparência, rótulo ou estado.
  */
-const REMOVE_GUARD_MS = 3000;
+const PIXEL_FUSE_MS = 700;
 
 export default function Finances() {
   const colors = palette[useColorScheme() ?? 'light'];
@@ -71,6 +68,12 @@ export default function Finances() {
   const [saving, setSaving] = useState(false);
   // Saída otimista: ids que saíram da lista e do total no toque e ainda não voltaram. O envio
   // é o de sempre (offline.removeEntry -> fila -> DELETE); o estado existe só para o render.
+  // Também é a proteção POR ITEM do "Remover": o ref muda de forma síncrona no toque aceito e
+  // guarda o id até a remoção terminar (confirmada ou devolvida). Toque repetido no MESMO item
+  // (dois toques no mesmo quadro, handler reaproveitado, retoque na linha que está saindo) é
+  // absorvido em silêncio. Toque no "Remover" de outra linha é aceito na hora, mesmo com o envio
+  // anterior ainda em voo, desde que não seja na faixa que a linha removida liberou (fusível
+  // de posição abaixo).
   const [optimisticIds, setOptimisticIds] = useState<ReadonlySet<string>>(() => new Set());
   const optimisticRef = useRef<ReadonlySet<string>>(new Set());
   // Acompanhamento da fila: remoções que a fila assumiu ("queued"), remoções otimistas já
@@ -78,10 +81,19 @@ export default function Finances() {
   const queuedOptimisticRef = useRef(new Set<string>());
   const seenOptimisticAliveRef = useRef(new Set<string>());
   const aliveDeletesRef = useRef(new Set<string>());
-  // Guarda invisível da rajada: instante (relógio do aparelho) em que a janela do último toque
-  // aceito termina. É só ref: nenhum botão muda de aparência, rótulo ou estado.
-  const guardUntilRef = useRef<number | null>(null);
   const announcedFailures = useRef<Set<string> | null>(null);
+  // Remoções já confirmadas nesta visita à tela: o item não existe mais, e um handler que ainda
+  // aponte para ele (toque no mesmo quadro ou resquício da rajada) não dispara um segundo DELETE.
+  // Se a remoção falhar, o id não entra aqui (o item volta e pode ser removido de novo).
+  const confirmedRemovalsRef = useRef(new Set<string>());
+  // Fusível de posição: as faixas verticais (y0..y1) que linhas removidas liberaram e até quando
+  // (relógio do aparelho, contado do último toque absorvido na faixa) os toques no "Remover" de
+  // quem subiu para lá continuam absorvidos. Uma faixa por linha removida: remover em outra faixa
+  // não desarma a primeira. Só ref: invisível e sem estado no render.
+  const removeFusesRef = useRef<Array<{ y0: number; y1: number; until: number; rowId: string }>>([]);
+  // Faixa vertical de cada linha da lista de lançamentos, medida pelo onLayout do contêiner da
+  // linha (o que muda de y quando o vizinho sobe). É o que dá ao fusível a posição da faixa.
+  const rowBandRef = useRef(new Map<string, { y: number; height: number }>());
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
   const [notice, showNotice, closeNotice] = useNoticeDialog();
   const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
@@ -104,6 +116,8 @@ export default function Finances() {
     if (transactions.status === 'fulfilled') {
       // A cópia local do servidor é substituída pela resposta (o otimismo dos toques é à parte, no render).
       entriesMonth.current = selectedMonth;
+      // Se o servidor voltou a devolver um item já confirmado como removido, ele volta a ser removível.
+      for (const item of transactions.value) confirmedRemovalsRef.current.delete(item.id);
       setEntries(transactions.value);
       setLoadErrorMonth(null);
     } else if (entriesMonth.current !== selectedMonth) {
@@ -136,6 +150,9 @@ export default function Finances() {
     setLoading(false);
   }, [authorizedRequest, selectedMonth, showNotice]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // Trocar de mês é uma ação deliberada fora da lista: a faixa protegida no mês anterior não
+  // vale para o mês novo, onde aquela faixa é de outro lançamento, de outra lista.
+  useEffect(() => { removeFusesRef.current = []; }, [selectedMonth]);
   useScreenRefresh(load, selectedMonth);
   // As linhas do mês vêm de `entries` + fila: remoção pendente/enviando já não desenha a linha
   // (ela só vive em Pendências); a que falhou volta com o selo. As linhas do servidor só valem
@@ -248,6 +265,7 @@ export default function Finances() {
   /** Remoção confirmada (servidor, 404 ou criação local cancelada): a linha sai também da cópia local do servidor. */
   function finishConfirmed(id: string) {
     aliveDeletesRef.current.delete(id);
+    confirmedRemovalsRef.current.add(id);
     setEntries(previous => (previous.some(item => item.id === id) ? previous.filter(item => item.id !== id) : previous));
     forgetOptimistic(id);
   }
@@ -278,10 +296,14 @@ export default function Finances() {
       const current = deletes.get(id);
       if (current) {
         if (current.status === 'failed') {
-          // Falhou: volta para a lista, com o selo de falha/conflito que o view já monta.
+          // Falhou: volta para a lista, com o selo de falha/conflito que o view já monta, e o id
+          // sai da guarda (a linha não oferece Remover com selo; depois de Descartar, volta a ser
+          // removível normalmente).
           next.delete(id);
           queuedOptimisticRef.current.delete(id);
           seenOptimisticAliveRef.current.delete(id);
+          confirmedRemovalsRef.current.delete(id);
+          disarmRemoveFuse(id);
           changed = true;
         }
         continue;
@@ -298,20 +320,46 @@ export default function Finances() {
     }
     if (confirmed.length) {
       const gone = new Set(confirmed);
+      for (const id of gone) confirmedRemovalsRef.current.add(id);
       setEntries(previous => (previous.some(item => gone.has(item.id)) ? previous.filter(item => !gone.has(item.id)) : previous));
     }
     if (changed) applyOptimistic(next);
   }, [offline.items]);
+  /** A linha cujo "Remover" armou um fusível não saiu (a remoção falhou ou a criação local voltou
+   *  para a lista): o fusível dela cai, para um toque logo em seguida não ser absorvido à toa. */
+  function disarmRemoveFuse(id: string) {
+    removeFusesRef.current = removeFusesRef.current.filter(fuse => fuse.rowId !== id);
+  }
   function removeEntry(row: FinanceRow) {
-    const now = Date.now();
-    // Guarda invisível: dentro da janela aberta pelo último toque aceito, qualquer toque em
-    // "Remover" (de qualquer linha) é ignorado em silêncio. O vizinho que subiu para o mesmo
-    // pixel não dispara DELETE; nenhum botão muda de aparência ou de estado.
-    if (guardUntilRef.current !== null && now < guardUntilRef.current) return;
-    if (optimisticRef.current.has(row.id)) return;
-    guardUntilRef.current = now + REMOVE_GUARD_MS;
-    const { entry, resource } = row;
     const id = row.id;
+    const now = Date.now();
+    // Proteção por item: o mesmo lançamento (ainda em envio ou já removido) duas vezes, mesmo
+    // quadro ou handler reaproveitado, é ignorado em silêncio; nunca gera um segundo DELETE.
+    if (optimisticRef.current.has(id) || confirmedRemovalsRef.current.has(id)) return;
+    // Fusível de posição: toque no "Remover" de uma linha cuja faixa vertical é a que uma linha
+    // removida liberou (o vizinho que subiu para o mesmo pixel), dentro da janela contada do
+    // último toque absorvido na faixa. Absorvido em silêncio e rearma a janela daquela faixa;
+    // qualquer outra faixa passa direto.
+    const band = rowBandRef.current.get(id);
+    if (band) {
+      const y0 = band.y;
+      const y1 = band.y + band.height;
+      const hit = removeFusesRef.current.find(fuse => now < fuse.until && y0 < fuse.y1 && y1 > fuse.y0);
+      if (hit) {
+        hit.until = now + PIXEL_FUSE_MS;
+        return;
+      }
+    }
+    // Toque aceito: a faixa desta linha fica protegida por uma janela curta depois que ela sair.
+    // As faixas ainda vivas de outras remoções recentes continuam valendo.
+    if (band) {
+      const y1 = band.y + band.height;
+      removeFusesRef.current = [
+        ...removeFusesRef.current.filter(fuse => fuse.until > now && (fuse.y0 !== band.y || fuse.y1 !== y1)),
+        { y0: band.y, y1, until: now + PIXEL_FUSE_MS, rowId: id },
+      ];
+    }
+    const { entry, resource } = row;
     // Saída imediata: a linha some e o total cai neste mesmo quadro; o envio é o de sempre.
     applyOptimistic(new Set(optimisticRef.current).add(id));
     void (async () => {
@@ -335,14 +383,20 @@ export default function Finances() {
         // Criação local que já estava sendo enviada: a fila não consegue mais cancelar; ela volta
         // para a lista com o estado em que está. Remoção de item do servidor segue na fila: o
         // vigia acima confirma ou devolve quando o estado mudar.
-        if (row.local) forgetOptimistic(id);
-        else if (optimisticRef.current.has(id)) queuedOptimisticRef.current.add(id);
+        if (row.local) {
+          forgetOptimistic(id);
+          disarmRemoveFuse(id);
+        } else if (optimisticRef.current.has(id)) queuedOptimisticRef.current.add(id);
         return;
       }
       // 'failed' (ou exceção da fila): o item volta na posição original; o aviso único sai do
       // estado da fila (failed) ou, se a fila nem chegou a registrar, daqui. A checagem do
       // catch espera o próximo tick para não duplicar o aviso quando a fila chega a registrar a falha.
       forgetOptimistic(id);
+      // A remoção falhou: o lançamento volta para a lista (com o selo) e não fica marcado como
+      // confirmado. Com o selo ele não oferece Remover; depois de Descartar, pode ser removido de novo.
+      confirmedRemovalsRef.current.delete(id);
+      disarmRemoveFuse(id);
       if (result === undefined) {
         setTimeout(() => {
           if (!mounted.current) return;
@@ -372,7 +426,7 @@ export default function Finances() {
       const failed = row.badge?.status === 'failed';
       const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending'));
       const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending');
-      return <View key={row.key} style={s.budgetRow}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{row.badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{row.badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={`Remover ${entry.description}`} hitSlop={8} onPress={() => removeEntry(row)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable> : null}</View>;
+      return <View key={row.key} style={s.budgetRow} onLayout={event => { rowBandRef.current.set(row.id, { y: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height }); }}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{row.badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{row.badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={`Remover ${entry.description}`} hitSlop={8} onPress={() => removeEntry(row)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable> : null}</View>;
     }) : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
 
     {offline.items.length > 0 ? <View testID="pendencias">
