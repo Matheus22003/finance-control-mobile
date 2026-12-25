@@ -216,18 +216,31 @@ export function createUuid(): string {
  * uma versão anterior pode trazer duplicados; sem esta consolidação a duplicata sobrevive para
  * sempre e o cartão de Pendências mostra a mesma remoção duas vezes (o contador soma as duas).
  *
- * Fica a operação mais avançada de cada par (op, serverId): em envio > pendente > falha; entre duas
- * falhas, a que guarda o conflito (é a que a tela precisa para resolver).
+ * Fica a operação mais avançada de cada par (op, serverId): pendente > falha (o "enviando" já foi
+ * rebaixado a pendente antes de consolidar); entre duas falhas, a que guarda o conflito (é a que a
+ * tela precisa para resolver). O sobrevivente nunca perde a trava otimista: se só o descartado
+ * trazia `expectedUpdatedAt`, o valor passa para ele (sem isso, o próximo DELETE sairia
+ * incondicional e poderia apagar algo que mudou em outro aparelho).
  */
-const STATUS_RANK: Record<OfflineSyncStatus, number> = { sending: 3, pending: 2, failed: 1 };
+type ServerItem = OfflineDeleteItem | OfflineUpdateItem;
 
-function winner(current: OfflineItem, candidate: OfflineItem): OfflineItem {
-  const byStatus = STATUS_RANK[candidate.status] - STATUS_RANK[current.status];
-  if (byStatus !== 0) return byStatus > 0 ? candidate : current;
-  const currentConflict = 'conflict' in current && Boolean(current.conflict);
-  const candidateConflict = 'conflict' in candidate && Boolean(candidate.conflict);
-  if (currentConflict !== candidateConflict) return candidateConflict ? candidate : current;
-  return Date.parse(candidate.createdAt) >= Date.parse(current.createdAt) ? candidate : current;
+// `sending` nunca chega ao rank: `normalizeLoadedQueue` o rebaixa a `pending` antes de consolidar.
+const STATUS_RANK: Record<'pending' | 'failed', number> = { pending: 2, failed: 1 };
+const rank = (status: OfflineSyncStatus) => (status === 'pending' ? STATUS_RANK.pending : STATUS_RANK.failed);
+
+function winner(current: ServerItem, candidate: ServerItem): ServerItem {
+  const byStatus = rank(candidate.status) - rank(current.status);
+  const chosen = byStatus !== 0
+    ? (byStatus > 0 ? candidate : current)
+    : (() => {
+      const currentConflict = Boolean(current.conflict);
+      const candidateConflict = Boolean(candidate.conflict);
+      if (currentConflict !== candidateConflict) return candidateConflict ? candidate : current;
+      return Date.parse(candidate.createdAt) >= Date.parse(current.createdAt) ? candidate : current;
+    })();
+  if (chosen.expectedUpdatedAt !== undefined) return chosen;
+  const discarded = chosen === current ? candidate : current;
+  return discarded.expectedUpdatedAt === undefined ? chosen : { ...chosen, expectedUpdatedAt: discarded.expectedUpdatedAt };
 }
 
 export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
@@ -248,7 +261,7 @@ export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
       items.push(item);
       continue;
     }
-    items[at] = winner(items[at]!, item);
+    items[at] = winner(items[at] as ServerItem, item as ServerItem);
   }
   const changed = items.length !== queue.items.length || items.some((item, index) => item !== queue.items[index]);
   return changed ? { ...queue, items } : queue;

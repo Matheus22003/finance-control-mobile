@@ -178,13 +178,36 @@ describe('offline queue controller', () => {
     });
 
     it('keeps the more advanced state when both duplicates are alive', () => {
-      const sending = parseQueue(JSON.stringify({ version: 1, items: [
-        deleteItem('delete:a', 'srv-1', { status: 'pending', errorKind: undefined }),
-        deleteItem('delete:b', 'srv-1', { status: 'sending', errorKind: undefined }),
+      // O "enviando" é rebaixado a pendente ao carregar, então o rank que decide aqui é
+      // pendente > falha: a duplicata que ainda vai ser enviada sobrevive à que já falhou.
+      // As datas são invertidas de propósito (a falha é a MAIS NOVA) para que só o rank decida.
+      const parsed = parseQueue(JSON.stringify({ version: 1, items: [
+        deleteItem('delete:a', 'srv-1', { status: 'failed', errorKind: 'retryable', createdAt: '2026-12-25T12:00:00Z' }),
+        deleteItem('delete:b', 'srv-1', { status: 'pending', errorKind: undefined, createdAt: '2026-12-25T10:00:00Z' }),
       ] }));
-      // O envio em curso volta a "pendente" ao reiniciar, mas continua sendo o sobrevivente.
+      expect(parsed.items).toHaveLength(1);
+      expect(parsed.items[0]).toMatchObject({ op: 'delete', id: 'delete:b', status: 'pending' });
+
+      // E o "enviando" de um reinício vira pendente mantendo-se o sobrevivente.
+      const sending = parseQueue(JSON.stringify({ version: 1, items: [
+        deleteItem('delete:c', 'srv-2', { status: 'failed', errorKind: 'retryable', createdAt: '2026-12-25T12:00:00Z' }),
+        deleteItem('delete:d', 'srv-2', { status: 'sending', errorKind: undefined, createdAt: '2026-12-25T10:00:00Z' }),
+      ] }));
       expect(sending.items).toHaveLength(1);
-      expect(sending.items[0]).toMatchObject({ op: 'delete', id: 'delete:b', status: 'pending' });
+      expect(sending.items[0]).toMatchObject({ op: 'delete', id: 'delete:d', status: 'pending' });
+    });
+
+    it('the surviving duplicate never loses the optimistic guard (expectedUpdatedAt)', () => {
+      // Só o descartado trazia a versão de referência: sem preservá-la, o próximo DELETE sairia
+      // incondicional e poderia apagar algo que mudou em outro aparelho.
+      const parsed = parseQueue(JSON.stringify({ version: 1, items: [
+        deleteItem('delete:a', 'srv-1', { status: 'failed', errorKind: 'retryable', expectedUpdatedAt: '2026-12-01T10:00:00Z', createdAt: '2026-12-25T10:00:00Z' }),
+        deleteItem('delete:b', 'srv-1', { status: 'failed', errorKind: 'retryable', createdAt: '2026-12-25T11:00:00Z' }),
+      ] }));
+      expect(parsed.items).toHaveLength(1);
+      const kept = parsed.items[0]!;
+      expect(kept.id).toBe('delete:b');
+      expect(kept.op === 'delete' ? kept.expectedUpdatedAt : null).toBe('2026-12-01T10:00:00Z');
     });
 
     it('collapses duplicated edits too, and leaves different entries alone', () => {
