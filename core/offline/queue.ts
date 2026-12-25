@@ -209,10 +209,62 @@ export function createUuid(): string {
   return secureUuid();
 }
 
-/** Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício. */
+/**
+ * Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício, e
+ * nunca pode haver duas operações vivas do mesmo tipo para o mesmo lançamento do servidor. A fila
+ * em memória já nasce única (`addDelete`/`addUpdate` recusam repetição), mas um arquivo gravado por
+ * uma versão anterior pode trazer duplicados; sem esta consolidação a duplicata sobrevive para
+ * sempre e o cartão de Pendências mostra a mesma remoção duas vezes (o contador soma as duas).
+ *
+ * Fica a operação mais avançada de cada par (op, serverId): pendente > falha (o "enviando" já foi
+ * rebaixado a pendente antes de consolidar); entre duas falhas, a que guarda o conflito (é a que a
+ * tela precisa para resolver). O sobrevivente nunca perde a trava otimista: se só o descartado
+ * trazia `expectedUpdatedAt`, o valor passa para ele (sem isso, o próximo DELETE sairia
+ * incondicional e poderia apagar algo que mudou em outro aparelho).
+ */
+type ServerItem = OfflineDeleteItem | OfflineUpdateItem;
+
+// `sending` nunca chega ao rank: `normalizeLoadedQueue` o rebaixa a `pending` antes de consolidar.
+const STATUS_RANK: Record<'pending' | 'failed', number> = { pending: 2, failed: 1 };
+const rank = (status: OfflineSyncStatus) => (status === 'pending' ? STATUS_RANK.pending : STATUS_RANK.failed);
+
+function winner(current: ServerItem, candidate: ServerItem): ServerItem {
+  const byStatus = rank(candidate.status) - rank(current.status);
+  const chosen = byStatus !== 0
+    ? (byStatus > 0 ? candidate : current)
+    : (() => {
+      const currentConflict = Boolean(current.conflict);
+      const candidateConflict = Boolean(candidate.conflict);
+      if (currentConflict !== candidateConflict) return candidateConflict ? candidate : current;
+      return Date.parse(candidate.createdAt) >= Date.parse(current.createdAt) ? candidate : current;
+    })();
+  if (chosen.expectedUpdatedAt !== undefined) return chosen;
+  const discarded = chosen === current ? candidate : current;
+  return discarded.expectedUpdatedAt === undefined ? chosen : { ...chosen, expectedUpdatedAt: discarded.expectedUpdatedAt };
+}
+
 export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
-  const items = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
-  return { ...queue, items };
+  const revived = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
+  // Uma entrada por (op, serverId). Criações locais e itens cujo id já é único ficam intactos.
+  const slots = new Map<string, number>();
+  const items: OfflineItem[] = [];
+  for (const item of revived) {
+    if (item.op === 'create') {
+      slots.set(`create:${item.id}`, items.length);
+      items.push(item);
+      continue;
+    }
+    const key = `${item.op}:${item.serverId}`;
+    const at = slots.get(key);
+    if (at === undefined) {
+      slots.set(key, items.length);
+      items.push(item);
+      continue;
+    }
+    items[at] = winner(items[at] as ServerItem, item as ServerItem);
+  }
+  const changed = items.length !== queue.items.length || items.some((item, index) => item !== queue.items[index]);
+  return changed ? { ...queue, items } : queue;
 }
 
 /**
