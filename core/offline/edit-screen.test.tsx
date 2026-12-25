@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import TransactionEdit from '@/app/transaction-edit';
 import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
 
@@ -179,7 +180,7 @@ function conflictItem(overrides: Partial<Extract<OfflineItem, { op: 'update' }>>
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<NoticeProvider><TransactionEdit /></NoticeProvider>);
+    root.render(<SafeAreaProvider><NoticeProvider><TransactionEdit /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);

@@ -8,6 +8,7 @@ import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import { DISCREET_NOTICE_MS, NoticeProvider, useDiscreetNotice } from '@/components/DiscreetNotice';
 import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
+import { SafeAreaProvider, ZERO_INSETS } from '@/core/ui/safe-area-test-double';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -26,7 +27,23 @@ vi.mock('react-native', async () => {
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
 
+// O dublê fiel do react-native-safe-area-context é registrado uma vez em vitest.setup.ts. Aqui cada
+// teste monta o NoticeProvider sob o mesmo SafeAreaProvider que o app real tem no ExpoRoot.
 const roots: Root[] = [];
+
+/** Aparelho de teste: o app real sempre monta o NoticeProvider sob o SafeAreaProvider do ExpoRoot. */
+function Device({ bottom = 0, children }: { bottom?: number; children: ReactNode }) {
+  return (
+    <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 360, height: 780 }, insets: { ...ZERO_INSETS, bottom } }}>
+      {children}
+    </SafeAreaProvider>
+  );
+}
+
+function hostBottom(root: Root): number | undefined {
+  const style = band(root)!.props.style as Array<Record<string, unknown>>;
+  return Object.assign({}, ...style).bottom as number | undefined;
+}
 
 function getTextContent(instance: TestInstance): string {
   return instance.children.map(child => (typeof child === 'string' ? child : getTextContent(child))).join('');
@@ -65,7 +82,7 @@ function Probe({ onReady }: { onReady: (notice: ReturnType<typeof useDiscreetNot
 describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', () => {
   it('shows the band with title and message, is announced politely and is not a Modal (does not block the screen)', () => {
     let api: ReturnType<typeof useDiscreetNotice> | null = null;
-    const root = render(<NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider>);
+    const root = render(<Device><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
     expect(band(root)).toBeUndefined();
 
     act(() => { api!.show('Salvo no aparelho', 'Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.'); });
@@ -92,7 +109,7 @@ describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', ()
   it('goes away by itself after the configured time', () => {
     vi.useFakeTimers();
     let api: ReturnType<typeof useDiscreetNotice> | null = null;
-    const root = render(<NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider>);
+    const root = render(<Device><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
     act(() => { api!.show('Alteração guardada no aparelho', 'Sem conexão com o servidor agora.'); });
     expect(DISCREET_NOTICE_MS).toBe(6000);
     expect(band(root)).toBeDefined();
@@ -108,7 +125,7 @@ describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', ()
   it('can be dismissed by the Fechar button before the time runs out', () => {
     vi.useFakeTimers();
     let api: ReturnType<typeof useDiscreetNotice> | null = null;
-    const root = render(<NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider>);
+    const root = render(<Device><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
     act(() => { api!.show('Salvo no aparelho', 'Mensagem.'); });
     const close = pressable(root, 'Fechar aviso')!;
     expect(close.props.accessibilityRole).toBe('button');
@@ -119,7 +136,7 @@ describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', ()
   it('restarts the countdown when a new notice replaces the one on screen', () => {
     vi.useFakeTimers();
     let api: ReturnType<typeof useDiscreetNotice> | null = null;
-    const root = render(<NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider>);
+    const root = render(<Device><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
     act(() => { api!.show('Salvo no aparelho', 'Primeira mensagem.'); });
     act(() => { vi.advanceTimersByTime(4000); });
     // Segunda mensagem antes de a primeira sumir: a contagem recomeça do zero para ela.
@@ -138,9 +155,11 @@ describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', ()
     const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
     roots.push(root);
     const tree = (name: string) => (
-      <NoticeProvider>
-        <Probe key={name} onReady={notice => { api = notice; }} />
-      </NoticeProvider>
+      <Device>
+        <NoticeProvider>
+          <Probe key={name} onReady={notice => { api = notice; }} />
+        </NoticeProvider>
+      </Device>
     );
     act(() => { root.render(tree('create')); });
     act(() => { api!.show('Salvo no aparelho', 'Sem conexão com o servidor agora.'); });
@@ -150,6 +169,52 @@ describe('DiscreetNotice: aviso discreto, não bloqueante, do design system', ()
     expect(getAllText(root)).toContain('Salvo no aparelho');
     act(() => { vi.advanceTimersByTime(DISCREET_NOTICE_MS); });
     expect(band(root)).toBeUndefined();
+  });
+
+  it('keeps bottom at 132 when the bottom safe area inset is 0', () => {
+    let api: ReturnType<typeof useDiscreetNotice> | null = null;
+    const root = render(<Device bottom={0}><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
+    act(() => { api!.show('Salvo no aparelho', 'Mensagem.'); });
+
+    const host = band(root)!;
+    expect(hostBottom(root)).toBe(132);
+    // Continua flutuando fora do fluxo do layout, sem empurrar o conteúdo.
+    const style = Object.assign({}, ...(host.props.style as Array<Record<string, unknown>>));
+    expect(style.position).toBe('absolute');
+    expect(style.left).toBe(16);
+    expect(style.right).toBe(16);
+    expect(host.props.pointerEvents).toBe('box-none');
+  });
+
+  it('adds the bottom safe area inset to the 132 base (166 with inset 34)', () => {
+    let api: ReturnType<typeof useDiscreetNotice> | null = null;
+    const root = render(<Device bottom={34}><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>);
+    act(() => { api!.show('Salvo no aparelho', 'Mensagem.'); });
+
+    expect(hostBottom(root)).toBe(166);
+  });
+
+  it('follows the inset when the device reports another bottom safe area value', () => {
+    let api: ReturnType<typeof useDiscreetNotice> | null = null;
+    const tree = (bottom: number) => (
+      <Device bottom={bottom}><NoticeProvider><Probe onReady={notice => { api = notice; }} /></NoticeProvider></Device>
+    );
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    act(() => { root.render(tree(0)); });
+    act(() => { api!.show('Salvo no aparelho', 'Mensagem.'); });
+    expect(hostBottom(root)).toBe(132);
+    act(() => { root.render(tree(24)); });
+    expect(hostBottom(root)).toBe(156);
+  });
+
+  it('fails loudly without a SafeAreaProvider instead of silently falling back to a guessed inset', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(() => render(<NoticeProvider><Probe onReady={() => undefined} /></NoticeProvider>)).toThrow(/No safe area value available/);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });
 

@@ -4,6 +4,7 @@ import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import FinancesScreen from '@/app/(tabs)/finances';
 import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
 import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
 import type { OfflineItem } from '@/core/offline/types';
@@ -254,7 +255,7 @@ function expectRemovalNotice(root: Root, expectedMessage: string) {
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<NoticeProvider><FinancesScreen /></NoticeProvider>);
+    root.render(<SafeAreaProvider><NoticeProvider><FinancesScreen /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);

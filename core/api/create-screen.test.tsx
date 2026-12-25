@@ -4,6 +4,7 @@ import { createRoot, type Root, type TestInstance } from 'test-renderer';
 
 import CreateScreen from '@/app/create';
 import { NoticeProvider } from '@/components/DiscreetNotice';
+import { SafeAreaProvider } from '@/core/ui/safe-area-test-double';
 import { createExpense, createIncome } from '@/core/api/finance-api';
 import { withAuthorizedAccessToken } from '@/core/auth/authorized-request';
 import { OfflineSubmitError } from '@/core/offline/context';
@@ -124,7 +125,7 @@ async function press(root: Root, name: string) {
 async function renderScreen() {
   const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
   await act(async () => {
-    root.render(<NoticeProvider><CreateScreen /></NoticeProvider>);
+    root.render(<SafeAreaProvider><NoticeProvider><CreateScreen /></NoticeProvider></SafeAreaProvider>);
     await flushMicrotasks();
   });
   roots.push(root);
