@@ -146,6 +146,83 @@ describe('offline queue controller', () => {
     expect(parseQueue(JSON.stringify(stored)).items[0]!.status).toBe('pending');
   });
 
+  // Achado 1 do b21: o cartão de Pendências já mostrou a MESMA remoção duas vezes, com o
+  // contador somando as duas. A lista do mês deduplica por serverId; o cartão desenha a fila
+  // como ela está. Um arquivo com duas remoções do mesmo lançamento é herdado de versão anterior:
+  // ao ler, a fila consolida uma entrada por (op, serverId).
+  describe('a queue loaded from disk never keeps two operations of the same kind for one entry', () => {
+    const deleteItem = (id: string, serverId: string, extra: Record<string, unknown> = {}) => ({
+      op: 'delete' as const, id, resource: 'expense' as const, serverId,
+      summary: { description: 'QA21 um', amount: 11.11, transactionDate: '2026-12-20' },
+      status: 'failed' as const, attempts: 1, createdAt: '2026-12-25T13:16:32Z', ...extra,
+    });
+    const conflict = {
+      itemId: 'delete:b',
+      local: { description: 'QA21 um', amount: 11.11, transactionDate: '2026-12-20', category: 'FOOD' },
+      server: { description: 'QA21 um', amount: 11.99, transactionDate: '2026-12-25', category: 'FOOD' },
+      serverUpdatedAt: '2026-12-25T13:31:47Z',
+    };
+
+    it('keeps one delete per entry and prefers the one carrying the conflict', () => {
+      const parsed = parseQueue(JSON.stringify({ version: 1, items: [
+        deleteItem('delete:a', 'srv-1'),
+        deleteItem('delete:b', 'srv-1', { errorKind: 'conflict', conflict }),
+        deleteItem('delete:c', 'srv-2'),
+      ] }));
+      // Duas linhas no cartão para dois lançamentos reais, e o contador bate com as linhas.
+      expect(parsed.items).toHaveLength(2);
+      expect(parsed.items.map(item => item.op === 'delete' ? item.serverId : '')).toEqual(['srv-1', 'srv-2']);
+      const kept = parsed.items[0]!;
+      expect(kept).toMatchObject({ op: 'delete', serverId: 'srv-1', errorKind: 'conflict' });
+      expect(kept.op === 'delete' ? kept.conflict?.serverUpdatedAt : null).toBe('2026-12-25T13:31:47Z');
+    });
+
+    it('keeps the more advanced state when both duplicates are alive', () => {
+      const sending = parseQueue(JSON.stringify({ version: 1, items: [
+        deleteItem('delete:a', 'srv-1', { status: 'pending', errorKind: undefined }),
+        deleteItem('delete:b', 'srv-1', { status: 'sending', errorKind: undefined }),
+      ] }));
+      // O envio em curso volta a "pendente" ao reiniciar, mas continua sendo o sobrevivente.
+      expect(sending.items).toHaveLength(1);
+      expect(sending.items[0]).toMatchObject({ op: 'delete', id: 'delete:b', status: 'pending' });
+    });
+
+    it('collapses duplicated edits too, and leaves different entries alone', () => {
+      const edit = (id: string, serverId: string) => ({
+        op: 'update' as const, id, resource: 'expense' as const, serverId,
+        expectedUpdatedAt: '2026-12-20T10:00:00Z',
+        payload: { description: 'Cafe', amount: 15, transactionDate: '2026-12-24', category: 'FOOD' },
+        status: 'failed' as const, attempts: 1, createdAt: '2026-12-25T13:16:32Z',
+      });
+      const parsed = parseQueue(JSON.stringify({ version: 1, items: [
+        edit('update:a', 'srv-1'), edit('update:b', 'srv-1'),
+        deleteItem('delete:c', 'srv-2'), edit('update:d', 'srv-3'),
+      ] }));
+      expect(parsed.items).toHaveLength(3);
+      expect(parsed.items.map(item => item.op)).toEqual(['update', 'delete', 'update']);
+    });
+
+    it('a second Remover on the same entry never adds another operation, even in conflict', async () => {
+      const { controller, server } = makeController();
+      await controller.setActiveUser('user-a');
+      await settle();
+      server.state.nextDelete = vi.fn().mockRejectedValue(new ApiError('Stale version', 409, 'STALE_VERSION', {
+        code: 'STALE_VERSION',
+        current: { id: 'srv-exp', description: 'QA21 um', amount: 11.99, transactionDate: '2026-12-25', category: 'FOOD', updatedAt: '2026-12-25T13:31:47Z' },
+      }));
+      const removeSummary = { description: 'QA21 um', amount: 11.11, transactionDate: '2026-12-20' };
+
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-exp', expectedUpdatedAt: '2026-12-24T10:00:00Z', summary: removeSummary })).toBe('failed');
+      const firstId = controller.items()[0]!.id;
+      // Toques repetidos no mesmo Remover, com a remoção em conflito: nenhum id novo, nenhum DELETE.
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-exp', summary: removeSummary })).toBe('failed');
+      expect(await controller.removeEntry({ resource: 'expense', serverId: 'srv-exp', summary: removeSummary })).toBe('failed');
+      expect(controller.items()).toHaveLength(1);
+      expect(controller.items()[0]!.id).toBe(firstId);
+      expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+    });
+  });
+
   it('drops malformed queue contents safely', () => {
     expect(parseQueue('not json').items).toEqual([]);
     expect(parseQueue('{"version":99,"items":[]}').items).toEqual([]);

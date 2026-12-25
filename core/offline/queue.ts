@@ -209,10 +209,49 @@ export function createUuid(): string {
   return secureUuid();
 }
 
-/** Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício. */
+/**
+ * Normaliza o que veio do disco: nada pode ficar preso em "enviando" depois de um reinício, e
+ * nunca pode haver duas operações vivas do mesmo tipo para o mesmo lançamento do servidor. A fila
+ * em memória já nasce única (`addDelete`/`addUpdate` recusam repetição), mas um arquivo gravado por
+ * uma versão anterior pode trazer duplicados; sem esta consolidação a duplicata sobrevive para
+ * sempre e o cartão de Pendências mostra a mesma remoção duas vezes (o contador soma as duas).
+ *
+ * Fica a operação mais avançada de cada par (op, serverId): em envio > pendente > falha; entre duas
+ * falhas, a que guarda o conflito (é a que a tela precisa para resolver).
+ */
+const STATUS_RANK: Record<OfflineSyncStatus, number> = { sending: 3, pending: 2, failed: 1 };
+
+function winner(current: OfflineItem, candidate: OfflineItem): OfflineItem {
+  const byStatus = STATUS_RANK[candidate.status] - STATUS_RANK[current.status];
+  if (byStatus !== 0) return byStatus > 0 ? candidate : current;
+  const currentConflict = 'conflict' in current && Boolean(current.conflict);
+  const candidateConflict = 'conflict' in candidate && Boolean(candidate.conflict);
+  if (currentConflict !== candidateConflict) return candidateConflict ? candidate : current;
+  return Date.parse(candidate.createdAt) >= Date.parse(current.createdAt) ? candidate : current;
+}
+
 export function normalizeLoadedQueue(queue: OfflineQueue): OfflineQueue {
-  const items = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
-  return { ...queue, items };
+  const revived = queue.items.map(item => (item.status === 'sending' ? applyPatch(item, { status: 'pending' }) : item));
+  // Uma entrada por (op, serverId). Criações locais e itens cujo id já é único ficam intactos.
+  const slots = new Map<string, number>();
+  const items: OfflineItem[] = [];
+  for (const item of revived) {
+    if (item.op === 'create') {
+      slots.set(`create:${item.id}`, items.length);
+      items.push(item);
+      continue;
+    }
+    const key = `${item.op}:${item.serverId}`;
+    const at = slots.get(key);
+    if (at === undefined) {
+      slots.set(key, items.length);
+      items.push(item);
+      continue;
+    }
+    items[at] = winner(items[at]!, item);
+  }
+  const changed = items.length !== queue.items.length || items.some((item, index) => item !== queue.items[index]);
+  return changed ? { ...queue, items } : queue;
 }
 
 /**
