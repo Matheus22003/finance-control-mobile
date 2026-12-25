@@ -24,18 +24,6 @@ const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 /** Identifica uma falha nova do mesmo item (o contador sobe a cada nova rodada que falha). */
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;
 type ConflictTarget = { itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict };
-/**
- * Janela invisível de proteção do "Remover": depois de um toque aceito, por este tempo novo
- * toque em "Remover" de QUALQUER linha é ignorado em silêncio. O item tocado sai da lista no
- * mesmo quadro, então o vizinho sobe para o mesmo pixel; sem a janela, o segundo toque da
- * rajada (≈0,5 s entre eles, último por volta de 2,0–2,5 s) apagaria o lançamento errado
- * quando o servidor responde rápido. 3 s cobre a rajada de cinco toques com folga e é contado
- * no relógio do aparelho, não na resposta do servidor. A guarda é por ref: nenhum estado
- * visual muda, os outros botões continuam parecendo normais e habilitados, e outras ações
- * (mês, Editar, Importar PDF) nunca são engolidas. Passado o tempo, o próximo item volta a
- * ser removível normalmente.
- */
-const REMOVE_GUARD_MS = 3000;
 
 export default function Finances() {
   const colors = palette[useColorScheme() ?? 'light'];
@@ -71,6 +59,11 @@ export default function Finances() {
   const [saving, setSaving] = useState(false);
   // Saída otimista: ids que saíram da lista e do total no toque e ainda não voltaram. O envio
   // é o de sempre (offline.removeEntry -> fila -> DELETE); o estado existe só para o render.
+  // Também é a proteção POR ITEM do "Remover": o ref muda de forma síncrona no toque aceito e
+  // guarda o id até a remoção terminar (confirmada ou devolvida). Toque repetido no MESMO item
+  // (dois toques no mesmo quadro, handler reaproveitado, retoque na linha que está saindo) é
+  // absorvido em silêncio; toque no "Remover" de OUTRA linha é outra intenção e é aceito na
+  // hora, mesmo no mesmo pixel e mesmo com o envio anterior ainda em voo.
   const [optimisticIds, setOptimisticIds] = useState<ReadonlySet<string>>(() => new Set());
   const optimisticRef = useRef<ReadonlySet<string>>(new Set());
   // Acompanhamento da fila: remoções que a fila assumiu ("queued"), remoções otimistas já
@@ -78,10 +71,11 @@ export default function Finances() {
   const queuedOptimisticRef = useRef(new Set<string>());
   const seenOptimisticAliveRef = useRef(new Set<string>());
   const aliveDeletesRef = useRef(new Set<string>());
-  // Guarda invisível da rajada: instante (relógio do aparelho) em que a janela do último toque
-  // aceito termina. É só ref: nenhum botão muda de aparência, rótulo ou estado.
-  const guardUntilRef = useRef<number | null>(null);
   const announcedFailures = useRef<Set<string> | null>(null);
+  // Remoções já confirmadas nesta visita à tela: o item não existe mais, e um handler que ainda
+  // aponte para ele (toque no mesmo quadro ou resquício da rajada) não dispara um segundo DELETE.
+  // Se a remoção falhar, o id não entra aqui (o item volta e pode ser removido de novo).
+  const confirmedRemovalsRef = useRef(new Set<string>());
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
   const [notice, showNotice, closeNotice] = useNoticeDialog();
   const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
@@ -104,6 +98,8 @@ export default function Finances() {
     if (transactions.status === 'fulfilled') {
       // A cópia local do servidor é substituída pela resposta (o otimismo dos toques é à parte, no render).
       entriesMonth.current = selectedMonth;
+      // Se o servidor voltou a devolver um item já confirmado como removido, ele volta a ser removível.
+      for (const item of transactions.value) confirmedRemovalsRef.current.delete(item.id);
       setEntries(transactions.value);
       setLoadErrorMonth(null);
     } else if (entriesMonth.current !== selectedMonth) {
@@ -248,6 +244,7 @@ export default function Finances() {
   /** Remoção confirmada (servidor, 404 ou criação local cancelada): a linha sai também da cópia local do servidor. */
   function finishConfirmed(id: string) {
     aliveDeletesRef.current.delete(id);
+    confirmedRemovalsRef.current.add(id);
     setEntries(previous => (previous.some(item => item.id === id) ? previous.filter(item => item.id !== id) : previous));
     forgetOptimistic(id);
   }
@@ -278,10 +275,13 @@ export default function Finances() {
       const current = deletes.get(id);
       if (current) {
         if (current.status === 'failed') {
-          // Falhou: volta para a lista, com o selo de falha/conflito que o view já monta.
+          // Falhou: volta para a lista, com o selo de falha/conflito que o view já monta, e o id
+          // sai da guarda (a linha não oferece Remover com selo; depois de Descartar, volta a ser
+          // removível normalmente).
           next.delete(id);
           queuedOptimisticRef.current.delete(id);
           seenOptimisticAliveRef.current.delete(id);
+          confirmedRemovalsRef.current.delete(id);
           changed = true;
         }
         continue;
@@ -298,18 +298,15 @@ export default function Finances() {
     }
     if (confirmed.length) {
       const gone = new Set(confirmed);
+      for (const id of gone) confirmedRemovalsRef.current.add(id);
       setEntries(previous => (previous.some(item => gone.has(item.id)) ? previous.filter(item => !gone.has(item.id)) : previous));
     }
     if (changed) applyOptimistic(next);
   }, [offline.items]);
   function removeEntry(row: FinanceRow) {
-    const now = Date.now();
-    // Guarda invisível: dentro da janela aberta pelo último toque aceito, qualquer toque em
-    // "Remover" (de qualquer linha) é ignorado em silêncio. O vizinho que subiu para o mesmo
-    // pixel não dispara DELETE; nenhum botão muda de aparência ou de estado.
-    if (guardUntilRef.current !== null && now < guardUntilRef.current) return;
-    if (optimisticRef.current.has(row.id)) return;
-    guardUntilRef.current = now + REMOVE_GUARD_MS;
+    // Proteção por item: o mesmo lançamento (ainda em envio ou já removido) duas vezes, mesmo
+    // quadro ou handler reaproveitado, é ignorado; outro lançamento é aceito na hora.
+    if (optimisticRef.current.has(row.id) || confirmedRemovalsRef.current.has(row.id)) return;
     const { entry, resource } = row;
     const id = row.id;
     // Saída imediata: a linha some e o total cai neste mesmo quadro; o envio é o de sempre.
@@ -343,6 +340,9 @@ export default function Finances() {
       // estado da fila (failed) ou, se a fila nem chegou a registrar, daqui. A checagem do
       // catch espera o próximo tick para não duplicar o aviso quando a fila chega a registrar a falha.
       forgetOptimistic(id);
+      // A remoção falhou: o lançamento volta para a lista (com o selo) e não fica marcado como
+      // confirmado. Com o selo ele não oferece Remover; depois de Descartar, pode ser removido de novo.
+      confirmedRemovalsRef.current.delete(id);
       if (result === undefined) {
         setTimeout(() => {
           if (!mounted.current) return;

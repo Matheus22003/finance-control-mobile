@@ -348,7 +348,7 @@ function pendingDelete(overrides: Partial<Extract<OfflineItem, { op: 'delete' }>
   };
 }
 
-describe('discreet removal: immediate exit, invisible guard, failure brings the item back', () => {
+describe('discreet removal: immediate exit, invisible per-item protection, failure brings the item back', () => {
   // A fila de verdade (core/offline/controller) é testada em controller.test.ts e offline-context.test.tsx.
   // Aqui a tela fala com a fila pelo contexto; este mock faz o papel da fila no nível da tela:
   // chama o "servidor", tira o lançamento da lista do servidor quando confirma e deixa o item como
@@ -357,12 +357,20 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
   /** O aviso único nomeia o lançamento e repete o texto em português da fila. */
   const failureMessage = `Mercado ficticio: ${failureReason}`;
   let deleteDeferred: ReturnType<typeof createDeferred<'done' | 'failed'>> | null = null;
+  // Como a fila de verdade: cada remoção entra com o seu id e a fila acumula as que estão em
+  // voo ao mesmo tempo (um DELETE por item, todos na mesma rodada).
+  const pendingDeletes = new Map<string, OfflineItem>();
+  function publishQueue() {
+    setOffline({ items: [...pendingDeletes.values()] });
+  }
 
   function installQueue() {
+    pendingDeletes.clear();
     testState.offline.removeEntry.mockImplementation(async (resource: string, serverId: string, summary: unknown, expectedUpdatedAt?: string) => {
       const id = `delete:queue-${serverId}`;
       // Como a fila de verdade: o item entra pendente, vai para envio e só então some ou falha.
-      setOffline({ items: [pendingDelete({ id, resource: resource as 'expense', serverId, summary: summary as never, expectedUpdatedAt })] });
+      pendingDeletes.set(id, pendingDelete({ id, resource: resource as 'expense', serverId, summary: summary as never, expectedUpdatedAt }));
+      publishQueue();
       const gate = deleteDeferred;
       const outcome = gate ? await gate.promise : 'done';
       if (outcome === 'done') {
@@ -371,22 +379,22 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
           const at = rows.findIndex(item => item.id === serverId);
           if (at >= 0) rows.splice(at, 1);
         }
-        setOffline({ items: [] });
+        pendingDeletes.delete(id);
+        publishQueue();
         return 'done';
       }
-      setOffline({
-        items: [pendingDelete({
-          id,
-          resource: resource as 'expense',
-          serverId,
-          summary: summary as never,
-          expectedUpdatedAt,
-          status: 'failed',
-          attempts: 1,
-          errorKind: 'terminal',
-          error: failureReason,
-        })],
-      });
+      pendingDeletes.set(id, pendingDelete({
+        id,
+        resource: resource as 'expense',
+        serverId,
+        summary: summary as never,
+        expectedUpdatedAt,
+        status: 'failed',
+        attempts: 1,
+        errorKind: 'terminal',
+        error: failureReason,
+      }));
+      publishQueue();
       return 'failed';
     });
   }
@@ -533,16 +541,14 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expectRemovalNotice(root, `Onibus ficticio: ${failureReason}`);
   });
 
-  it('never calls the queue twice when Remover is tapped twice before the screen re-renders, and the neighbor stays intact', async () => {
+  it('never calls the queue twice when Remover of the SAME item is tapped twice before the screen re-renders, and the neighbor stays intact', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
     const first = removeButtons(root)[0]!;
-    const neighbor = removeButtons(root)[1]!;
 
     await act(async () => {
       first.props.onPress?.();
       first.props.onPress?.();
-      neighbor.props.onPress?.();
       await flushMicrotasks();
     });
     expect(removedIds()).toEqual(['expense-1']);
@@ -580,7 +586,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expect(getAllText(root)).toContain('Onibus ficticio');
   });
 
-  it('taps on another row during the invisible window are ignored, and the neighbor button looked normal all along', async () => {
+  it('taps on another row are accepted immediately, even at the same pixel and with the first send still in flight, and every button looked normal all along', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
 
@@ -593,27 +599,30 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     expect(neighborBefore.props.accessibilityLabel).toBe('Remover Onibus ficticio');
     expect(neighborBefore.props.hitSlop).toBe(8);
 
-    // 1 s depois do primeiro toque (dentro da janela), a força no Remover do vizinho: ignorado.
+    // Logo depois do primeiro toque, com o envio ainda em voo, a força no Remover do vizinho
+    // é uma intenção no OUTRO item: sai na hora, um DELETE por item.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
       neighborBefore.props.onPress?.();
-      removeButtons(root).forEach(button => button.props.onPress?.());
       await flushMicrotasks();
     });
-    expect(removedIds()).toEqual(['expense-1']);
+    expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+    expect(textOfListWithout(root)).not.toContain('Onibus ficticio');
+    expect(getAllText(root)).toContain('R$ 0,00');
+    expect(getAllText(root)).toContain('Pendências (2)');
+    expect(removeButtons(root)).toHaveLength(0);
 
     await act(async () => {
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
-    expect(removedIds()).toEqual(['expense-1']);
-    expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
-    expect(textOfListWithout(root)).toContain('Onibus ficticio');
-    expect(server.expenses.map(item => item.id)).toEqual(['expense-2']);
+    expect(server.expenses).toEqual([]);
+    expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
+    expect(getAllText(root)).not.toContain('Removendo…');
+    expect(getAllText(root)).not.toContain('Removido');
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
-  it('releases the invisible guard after the window so the next item can be removed normally', async () => {
+  it('lets a sequence of different items go one after the other without any wait, each tap removing its own and the total dropping with each', async () => {
     deleteDeferred = createDeferred<'done' | 'failed'>();
     const root = await renderScreen();
 
@@ -624,17 +633,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     });
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
-    // Ainda na janela (2,9 s): o toque no próximo é ignorado em silêncio.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2900);
-      removeButtons(root)[0]!.props.onPress?.();
-      await flushMicrotasks();
-    });
-    expect(removedIds()).toEqual(['expense-1']);
-    // Depois de 3 s do toque aceito: o próximo item volta a ser removível normalmente.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(100);
-    });
+    // Sem espera nenhuma: o próximo item é removível na hora, mesmo no pixel que o vizinho ocupou.
     deleteDeferred = createDeferred<'done' | 'failed'>();
     await pressRemoveAt(root, 0);
     expect(removedIds()).toEqual(['expense-1', 'expense-2']);
@@ -829,7 +828,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
     });
   });
 
-  describe('burst of taps at the same pixel with a fast server (b15 D2 defect, now protected by an invisible window)', () => {
+  describe('bursts with a fast server (b15 D2 defect): same item blocked, different items each accepted', () => {
     const thirdExpense = { id: 'expense-3', description: 'Cafe ficticio', amount: 20, transactionDate: '2026-12-22', category: 'FOOD' };
     // Total dos três: R$ 153,45. Removido só o primeiro (R$ 123,45), a lista fica com os dois
     // vizinhos e o total em R$ 30,00. No defeito do b15, os toques seguintes levavam também os
@@ -839,17 +838,17 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       deleteDeferred = null;
     });
 
-    it('five taps about 0.5 s apart at the same spot with the server answering in ~100 ms remove exactly one and keep the neighbors', async () => {
+    it('five taps about 0.5 s apart on the SAME item with the server answering in ~100 ms remove exactly one and keep the neighbors', async () => {
       const root = await renderScreen();
       expect(getAllText(root)).toContain('R$ 153,45');
       expect(removeButtons(root)).toHaveLength(3);
 
-      // O servidor confirma em ms (gate nulo). O mesmo ponto da tela é batido 5 vezes a cada 0,5 s.
-      // 1º toque: a linha sai no mesmo quadro; o vizinho sobe para o mesmo pixel, e os toques 2–5
-      // (forçados no handler do vizinho, mais severo que o toque real) caem na janela invisível.
+      // O servidor confirma em ms (gate nulo). O MESMO Remover é batido 5 vezes a cada 0,5 s
+      // (handler do item tocado, como o toque realmente entrega): só o primeiro vale.
+      const tapped = removeButtons(root)[0]!;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
-        removeButtons(root)[0]?.props.onPress?.();
+        tapped.props.onPress?.();
         await flushMicrotasks();
       });
       expect(removedIds()).toEqual(['expense-1']);
@@ -861,7 +860,7 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       for (let n = 2; n <= 5; n += 1) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(500);
-          removeButtons(root)[0]?.props.onPress?.();
+          tapped.props.onPress?.();
           await flushMicrotasks();
         });
         expect(removedIds()).toEqual(['expense-1']);
@@ -879,13 +878,43 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
     });
 
-    it('taps on another row right after the first tap are ignored during the invisible window, then the next item is removable', async () => {
+    it('a rapid sequence on DIFFERENT items removes each one it touches, immediately, even with the previous send still in flight', async () => {
+      deleteDeferred = createDeferred<'done' | 'failed'>();
+      const root = await renderScreen();
+      expect(removeButtons(root)).toHaveLength(3);
+
+      // Topo, depois o item que subiu para o mesmo pixel, depois o seguinte: três intenções,
+      // três remoções, sem esperar o servidor e sem intervalo nenhum.
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1']);
+      expect(getAllText(root)).toContain('R$ 30,00');
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+      expect(getAllText(root)).toContain('R$ 20,00');
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1', 'expense-2', 'expense-3']);
+      expect(textOfListWithout(root)).toContain('Nenhum lançamento neste mês.');
+      expect(getAllText(root)).toContain('R$ 0,00');
+      // Cada item tem o seu DELETE e as pendências mostram os três.
+      expect(testState.offline.removeEntry).toHaveBeenCalledTimes(3);
+      expect(getAllText(root)).toContain('Pendências (3)');
+
+      await act(async () => {
+        deleteDeferred!.resolve('done');
+        await flushMicrotasks();
+      });
+      expect(server.expenses).toEqual([]);
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(testState.alert).not.toHaveBeenCalled();
+    });
+
+    it('taps on another row right after the first tap are accepted one by one, then the list is empty', async () => {
       const root = await renderScreen();
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1']);
       expect(getAllText(root)).not.toContain('Removido');
 
-      for (let n = 0; n < 3; n += 1) {
+      for (let n = 0; n < 2; n += 1) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(400);
           const buttons = removeButtons(root);
@@ -894,18 +923,13 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
             expect(button.props.accessibilityState).toBeUndefined();
           });
           buttons[0]?.props.onPress?.();
-          buttons[buttons.length - 1]?.props.onPress?.();
           await flushMicrotasks();
         });
       }
-      expect(removedIds()).toEqual(['expense-1']);
-      expect(getAllText(root)).toContain('R$ 30,00');
-
-      await act(async () => { await vi.advanceTimersByTimeAsync(1800); });
-      await pressRemoveAt(root, 0);
-      expect(removedIds()).toEqual(['expense-1', 'expense-2']);
-      expect(getAllText(root)).toContain('R$ 20,00');
-      expect(server.expenses.map(item => item.id)).toEqual(['expense-3']);
+      // O topo (que subiu), depois o último: cada toque tirou o seu.
+      expect(removedIds()).toEqual(['expense-1', 'expense-2', 'expense-3']);
+      expect(getAllText(root)).toContain('R$ 0,00');
+      expect(server.expenses).toEqual([]);
     });
 
     it('keeps the total coherent with what is visible during and after the removal', async () => {
@@ -940,8 +964,8 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
-        // O ponto do vizinho que subiu (dentro da janela): nada pode sair.
-        removeButtons(root)[0]!.props.onPress?.();
+        // O MESMO item, de novo (handler reaproveitado): absorvido em silêncio.
+        tapped.props.onPress?.();
         await flushMicrotasks();
       });
       expect(removedIds()).toEqual(['expense-1']);
@@ -962,11 +986,62 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(removeButtons(root)).toHaveLength(2);
       expect(removeButtons(root).every(button => button.props.disabled === undefined)).toBe(true);
 
-      // Passada a janela, o item seguinte já pode ser removido normalmente.
+      // Sem espera nenhuma, o item seguinte já pode ser removido normalmente.
       deleteDeferred = createDeferred<'done' | 'failed'>();
-      await act(async () => { await vi.advanceTimersByTimeAsync(2600); });
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+    });
+
+    it('names the failed entry in the notice and returns only that item when another removal of the burst is confirmed', async () => {
+      // Duas remoções em voo: expense-1 confirma; expense-2 é recusada pelo servidor.
+      const pending = new Map<string, OfflineItem>();
+      const publish = () => setOffline({ items: [...pending.values()] });
+      const finishFirst = createDeferred<void>();
+      const refuseSecond = createDeferred<void>();
+      testState.offline.removeEntry.mockImplementation(async (resource: string, serverId: string, summary: unknown, expectedUpdatedAt?: string) => {
+        const id = `delete:queue-${serverId}`;
+        const base = pendingDelete({ id, resource: resource as 'expense', serverId, summary: summary as never, expectedUpdatedAt });
+        pending.set(id, base);
+        publish();
+        if (serverId === 'expense-1') {
+          await finishFirst.promise;
+          pending.delete(id);
+          server.expenses = server.expenses.filter(item => item.id !== serverId);
+          publish();
+          return 'done';
+        }
+        await refuseSecond.promise;
+        pending.set(id, { ...base, status: 'failed', attempts: 1, errorKind: 'terminal', error: failureReason });
+        publish();
+        return 'failed';
+      });
+      const root = await renderScreen();
+      // Topo e, logo depois, o item que subiu: as duas aceitas na hora.
+      await pressRemoveAt(root, 0);
+      await pressRemoveAt(root, 0);
+      expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+      expect(textOfListWithout(root)).not.toContain('Onibus ficticio');
+      expect(getAllText(root)).toContain('R$ 0,00');
+
+      await act(async () => {
+        finishFirst.resolve();
+        await flushMicrotasks();
+      });
+      // A confirmada não volta: só a linha da recusada aparece, com o aviso nomeando ela.
+      await act(async () => {
+        refuseSecond.resolve();
+        await flushMicrotasks();
+      });
+      const names = ['Mercado ficticio', 'Onibus ficticio'];
+      expect(transactionNamesInOrder(root, names)).toEqual(['Onibus ficticio']);
+      expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
+      expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | não sincronizou');
+      expect(getAllText(root)).toContain('R$ 10,00');
+      expectRemovalNotice(root, `Onibus ficticio: ${failureReason}`);
+      expect(getAllText(root)).not.toContain('Removendo…');
+      expect(getAllText(root)).not.toContain('Removido');
+      expect(server.expenses.map(item => item.id)).toEqual(['expense-2', 'expense-3']);
     });
 
     it('removing the middle item takes only it out, keeps the order of the others and the total without it', async () => {
@@ -1100,8 +1175,8 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(olderButtons).toHaveLength(1);
       expect(olderButtons[0]!.props.disabled).toBeUndefined();
 
-      // Passada a janela de 3 s do toque aceito, o botão do mês novo funciona normalmente.
-      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      // Sem espera nenhuma, o item do outro mês é removível normalmente (a proteção é por item,
+      // e o item protegido era de outro mês).
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1', 'expense-old']);
       expect(textOfListWithout(root)).not.toContain(olderRow.description);
@@ -1267,17 +1342,14 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
       expect(aboveAndList(root)).toEqual(baseline);
     });
 
-    it('keeps the month arrows, Editar and Importar PDF working during the invisible window: only other removals are ignored', async () => {
+    it('keeps the month arrows, Editar and Importar PDF working while a removal is in flight: only the same item is absorbed', async () => {
       server.monthly = { [localMonth()]: [firstExpense, secondExpense], [shiftMonth(localMonth(), -1)]: [] };
       const root = await renderScreen();
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1']);
       expect(textOfListWithout(root)).toContain('Onibus ficticio');
 
-      // 1 s depois (dentro da janela): trocar o mês continua funcionando normalmente.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
-      });
+      // Trocar o mês continua funcionando normalmente durante o envio.
       await act(async () => {
         pressedByText(root, '‹').props.onPress?.();
         await flushMicrotasks();
@@ -1288,36 +1360,42 @@ describe('discreet removal: immediate exit, invisible guard, failure brings the 
         await flushMicrotasks();
       });
       expect(getAllText(root)).toContain(formatMonth(localMonth()));
-      // A janela é do relógio do aparelho e não é engolida pelas setas: 2,9 s depois do toque
-      // aceito (ainda na janela), o Remover do vizinho segue ignorado.
       expect(textOfListWithout(root)).toContain('Onibus ficticio');
+      // Com o primeiro DELETE em voo, o vizinho (outro item) é aceito na hora.
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1900);
         removeButtons(root)[0]!.props.onPress?.();
         await flushMicrotasks();
       });
-      expect(removedIds()).toEqual(['expense-1']);
-      // Importar PDF e Editar seguem acionáveis durante a janela (não são engolidos pela guarda).
+      expect(removedIds()).toEqual(['expense-1', 'expense-2']);
+      expect(textOfListWithout(root)).toContain('Nenhum lançamento neste mês.');
+      // Importar PDF e Editar nunca são engolidos por remoção nenhuma (Editar já não existe com a
+      // lista vazia; o mês trocado volta a oferecer linhas).
       await tap(root, 'Importar PDF');
       expect(testState.push).toHaveBeenCalledWith('/import-pdf');
-      await tap(root, 'Editar Onibus ficticio');
-      expect(testState.push).toHaveBeenCalledWith({ pathname: '/transaction-edit', params: { id: 'expense-2', kind: 'expense' } });
-      expect(removedIds()).toEqual(['expense-1']);
+      await act(async () => {
+        pressedByText(root, '‹').props.onPress?.();
+        await flushMicrotasks();
+        pressedByText(root, '›').props.onPress?.();
+        await flushMicrotasks();
+      });
+      await tap(root, 'Importar PDF');
+      expect(testState.push).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps the guard counted on the device clock even while a slow server has not answered: after the window the next row is accepted', async () => {
+    it('accepts the next row on the device clock while a slow server has not answered, and the same item stays absorbed meanwhile', async () => {
       deleteDeferred = createDeferred<'done' | 'failed'>();
       const root = await renderScreen();
+      const tapped = removeButtons(root)[0]!;
       await pressRemoveAt(root, 0);
       expect(removedIds()).toEqual(['expense-1']);
-      // Servidor lento: 2,9 s depois, ainda na janela, o vizinho é ignorado.
+      // Servidor lento: 2,9 s depois o MESMO item ainda é absorvido em silêncio.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2900);
-        removeButtons(root)[0]!.props.onPress?.();
+        tapped.props.onPress?.();
         await flushMicrotasks();
       });
       expect(removedIds()).toEqual(['expense-1']);
-      // 3,1 s: a janela acabou mesmo com o primeiro DELETE ainda em voo; outro item é aceito.
+      // O outro item é aceito na hora, sem depender da resposta do servidor.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(200);
         removeButtons(root)[0]!.props.onPress?.();
@@ -1464,8 +1542,7 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain(money(10));
     expect(text).not.toContain(money(133.45));
 
-    // Passada a janela de 3 s do toque aceito, o vizinho remove normalmente.
-    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    // Sem espera nenhuma, o vizinho remove normalmente.
     await tap(root, 'Remover Onibus ficticio');
     await act(async () => { await flushMicrotasks(); });
     expect(testState.offline.removeEntry).toHaveBeenLastCalledWith('expense', 'expense-2', { description: 'Onibus ficticio', amount: 10, transactionDate: '2026-12-23' }, '2026-12-23T09:00:00Z');
