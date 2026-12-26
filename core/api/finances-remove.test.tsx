@@ -11,7 +11,7 @@ import type { OfflineItem } from '@/core/offline/types';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-type OfflineSnapshot = { items: OfflineItem[]; online: boolean };
+type OfflineSnapshot = { items: OfflineItem[]; online: boolean; offline?: boolean };
 
 const testState = vi.hoisted(() => ({
   accessToken: 'token' as string | null,
@@ -19,7 +19,7 @@ const testState = vi.hoisted(() => ({
   alert: vi.fn(),
   push: vi.fn(),
   offline: {
-    snapshot: { items: [], online: true } as OfflineSnapshot,
+    snapshot: { items: [], online: true, offline: false } as OfflineSnapshot,
     listeners: new Set<() => void>(),
     removeEntry: vi.fn(),
     retry: vi.fn(),
@@ -83,6 +83,8 @@ vi.mock('@/core/offline/context', async () => {
       return React.useMemo(() => ({
         items: snapshot.items,
         online: snapshot.online,
+        // Como o contexto real: `offline` só é verdadeiro depois de uma verificação falhada.
+        offline: snapshot.offline === true,
         hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
         submitCreate: async () => 'sent',
         submitUpdate: async () => ({ status: 'sent' }),
@@ -441,7 +443,7 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
@@ -1438,7 +1440,7 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
         conflict: { itemId: 'delete:3', local: { description: 'Conflito ficticio', amount: 70, transactionDate: '2026-11-19' }, server: { description: 'Conflito do servidor', amount: 80, transactionDate: '2026-11-18', category: 'OTHER' }, serverUpdatedAt: '2026-12-24T13:00:00Z' },
       });
       await act(async () => {
-        setOffline({ items: [nextMonthCreate, remoteFailed, remoteConflict], online: false });
+        setOffline({ items: [nextMonthCreate, remoteFailed, remoteConflict], online: false, offline: true });
         await flushMicrotasks();
       });
       const many = stack(root);
@@ -1601,7 +1603,7 @@ describe('finances list with the offline queue', () => {
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
@@ -1853,7 +1855,7 @@ describe('finances list with the offline queue', () => {
   });
 
   it('keeps every Remover looking normal while a removal waits in the queue, and the queued delete lives only in Pendencias', async () => {
-    setOffline({ items: [pendingDelete({ status: 'pending' }), localCreate()], online: false });
+    setOffline({ items: [pendingDelete({ status: 'pending' }), localCreate()], online: false, offline: true });
     const root = await renderScreen();
     const buttons = [...pressables(root, 'Remover Onibus ficticio'), ...pressables(root, 'Remover Padaria ficticia')];
     expect(buttons).toHaveLength(2);
@@ -1922,6 +1924,7 @@ describe('finances list with the offline queue', () => {
     setOffline({
       items: [localCreate({ id: 'local:2', payload: { description: 'Viagem ficticia', amount: 300, transactionDate: `${shiftMonth(localMonth(), 1)}-10`, category: 'LEISURE' } })],
       online: false,
+      offline: true,
     });
     const root = await renderScreen();
     const text = getAllText(root);
@@ -1951,7 +1954,7 @@ describe('finances list with the offline queue', () => {
   });
 
   it('does not alert about loading entries when the device is offline, and says the load failed instead of showing a false empty month', async () => {
-    testState.offline.snapshot = { items: [], online: false };
+    testState.offline.snapshot = { items: [], online: false, offline: true };
     fetchMock.mockImplementation(async () => { throw new TypeError('Network request failed'); });
     const root = await renderScreen();
     await act(async () => { await flushMicrotasks(); });
@@ -2209,7 +2212,7 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();

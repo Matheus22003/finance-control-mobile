@@ -26,14 +26,14 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
  * como sempre foi.
  */
 
-type OfflineSnapshot = { items: OfflineItem[]; online: boolean };
+type OfflineSnapshot = { items: OfflineItem[]; online: boolean; offline?: boolean };
 
 const testState = vi.hoisted(() => ({
   accessToken: 'token' as string | null,
   refresh: vi.fn(),
   push: vi.fn(),
   offline: {
-    snapshot: { items: [], online: true } as OfflineSnapshot,
+    snapshot: { items: [], online: true, offline: false } as OfflineSnapshot,
     listeners: new Set<() => void>(),
     removeEntry: vi.fn(),
     retry: vi.fn(),
@@ -97,6 +97,8 @@ vi.mock('@/core/offline/context', async () => {
       return React.useMemo(() => ({
         items: snapshot.items,
         online: snapshot.online,
+        // Como o contexto real: `offline` só é verdadeiro depois de uma verificação falhada.
+        offline: snapshot.offline === true,
         hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
         submitCreate: async () => 'sent',
         submitUpdate: async () => ({ status: 'sent' }),
@@ -260,7 +262,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   testState.accessToken = 'token';
   testState.push.mockReset();
-  testState.offline.snapshot = { items: [], online: true };
+  testState.offline.snapshot = { items: [], online: true, offline: false };
   testState.offline.listeners.clear();
   testState.offline.removeEntry.mockReset();
   testState.offline.retry.mockReset();
@@ -544,13 +546,28 @@ describe('UX-006: o cartão de Pendências só aparece quando há algo a ver', (
   });
 
   it('offline behaves as before: the card is there at once, with Tentar de novo, Descartar and Resolver conflito when they apply', async () => {
-    setOffline({ items: [localCreate()], online: false });
+    setOffline({ items: [localCreate()], online: false, offline: true });
     const root = await renderScreen();
     const text = getAllText(root);
     expect(text).toContain('Pendências (1)');
     expect(text).toContain('Sem conexão com o servidor.');
     expect(pendenciasText(root)).toContain('Padaria ficticia');
     expect(text).toContain('Despesas registradas no mês | R$ 148,45');
+  });
+
+  it('does not show the card at start-up before the connection check, even with items read from disk', async () => {
+    // Arranque real: a fila já tem o item e `online` ainda é falso porque a verificação não correu;
+    // `offline` também é falso (só é verdadeiro depois de uma verificação falhada).
+    setOffline({ items: [localCreate()], online: false });
+    const root = await renderScreen();
+    expect(getAllText(root)).not.toContain('Pendências');
+    // A verificação responde "tem rede": continua oculto, a contar o limite do envio saudável.
+    await act(async () => { setOffline({ online: true }); await flushMicrotasks(); });
+    expect(getAllText(root)).not.toContain('Pendências');
+    // A verificação falha (sem rede de verdade): aparece na hora, com o texto de sem conexão.
+    await act(async () => { setOffline({ online: false, offline: true }); await flushMicrotasks(); });
+    expect(getAllText(root)).toContain('Pendências (1)');
+    expect(getAllText(root)).toContain('Sem conexão com o servidor.');
   });
 
   it('does not count the same entry in the card and in the list at the same time', async () => {

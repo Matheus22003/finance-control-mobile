@@ -14,7 +14,7 @@ import { formatMonth, localDate, localMonth, shiftMonth } from '@/core/finance/m
 import { isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
-import { evaluatePendingCard, type PendingCardEvaluation, type PendingCardState } from '@/core/offline/pendencias';
+import { connectionState, evaluatePendingCard, type PendingCardEvaluation, type PendingCardState } from '@/core/offline/pendencias';
 import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
 import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -255,10 +255,12 @@ export default function Finances() {
   // UX-006 — o cartão de Pendências só aparece quando há algo que o utilizador precise de ver:
   // falta de rede, falha, conflito ou espera de nova tentativa (na hora) e envio online que passa
   // do limite declarado (PENDING_CARD_DELAY_MS). O relógio é reavaliado no prazo devolvido pelo
-  // módulo puro, sem intervalo a correr.
+  // módulo puro, sem intervalo a correr. O motivo "sem rede" só vale depois de uma verificação real
+  // falhada (`offline.offline`): no arranque, antes de perguntar ao servidor, o estado é
+  // "a verificar" e um envio saudável não faz o cartão piscar.
   const [pendingTick, setPendingTick] = useState(0);
   const pendingCardStateRef = useRef<PendingCardState>({});
-  const pendingCard: PendingCardEvaluation = evaluatePendingCard(pendingCardStateRef.current, offline.items, offline.online, Date.now());
+  const pendingCard: PendingCardEvaluation = evaluatePendingCard(pendingCardStateRef.current, offline.items, connectionState(offline.online, offline.offline), Date.now());
   pendingCardStateRef.current = pendingCard.state;
   const pendingVisible = pendingCard.visible;
   useEffect(() => {
@@ -520,7 +522,7 @@ export default function Finances() {
     {pendingVisible.length > 0 ? <View testID="pendencias">
       <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({pendingVisible.length})</Text>
-        <Text style={[s.muted, { color: colors.textMuted }]}>{offline.online ? 'Estes lançamentos serão enviados ao servidor em instantes.' : 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.'}</Text>
+        <Text style={[s.muted, { color: colors.textMuted }]}>{offline.offline ? 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.' : 'Estes lançamentos serão enviados ao servidor em instantes.'}</Text>
         {pendingVisible.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
           <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
           {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}
