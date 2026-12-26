@@ -24,6 +24,13 @@ const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 /** Identifica uma falha nova do mesmo item (o contador sobe a cada nova rodada que falha). */
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;
+/**
+ * Chave de conteúdo de um lançamento: a mesma forma para a versão local e para a do servidor, que
+ * não partilham identificador. Usada só para reconhecer, na resposta do mês, a linha que uma
+ * criação/edição em espera já representa.
+ */
+const entryKey = (resource: string, entry: { description: string; amount: number | string; transactionDate: string; category?: string }) =>
+  `${resource}|${entry.description}|${Number(entry.amount)}|${entry.transactionDate}|${entry.category ?? ''}`;
 type ConflictTarget = { itemId: string; operation: 'edit' | 'remove'; conflict: OfflineConflict };
 /**
  * Janela do fusível de posição do "Remover". Depois que uma linha é removida, o vizinho sobe
@@ -140,11 +147,21 @@ export default function Finances() {
       entriesMonth.current = selectedMonth;
       // Se o servidor voltou a devolver um item já confirmado como removido, ele volta a ser removível.
       for (const item of transactions.value) confirmedRemovalsRef.current.delete(item.id);
-      // A resposta do mês já traz o que foi confirmado pela fila antes desta leitura começar: as
-      // linhas em espera saem junto com a troca da lista, no mesmo quadro, para não haver dois
-      // instantes nem contagem dupla. Uma confirmação que chega depois de a leitura começar fica.
+      // Uma linha em espera só fica se a confirmação dela chegou DEPOIS de esta leitura começar
+      // (a resposta pode ou não trazer o lançamento; nesse caso a linha em espera é a única cópia)
+      // E a resposta ainda NÃO traz a versão do servidor. Se a confirmação é anterior à leitura, a
+      // resposta já a inclui; e se, mesmo posterior, a resposta já trouxer o lançamento (o POST
+      // chegou ao servidor antes do GET), deixá-la seria contar duas vezes. A correspondência é
+      // pelo conteúdo (mesmo tipo, descrição, valor, data e categoria), porque a resposta do
+      // servidor não conhece o id local. Empate de conteúdo com outro lançamento do mesmo mês
+      // resolve a favor de sair: a versão do servidor já está na lista e a linha em espera não é
+      // necessária para nada.
+      const serverKeys = new Set(transactions.value.map(entry => entryKey(isExpense(entry) ? 'expense' : 'income', entry)));
       for (const [id, entry] of [...handoffRef.current]) {
-        if (entry.seq < startedSeq) handoffRef.current.delete(id);
+        const local = entry.item;
+        // Só criações e edições entram em espera; a remoção não tem `payload`.
+        const content = local.op === 'delete' ? null : local.payload;
+        if (entry.seq < startedSeq || (content && serverKeys.has(entryKey(local.resource, content)))) handoffRef.current.delete(id);
       }
       suppressedHandoffRef.current.clear();
       setEntries(transactions.value);

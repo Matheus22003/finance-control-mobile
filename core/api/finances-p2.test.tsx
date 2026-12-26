@@ -390,6 +390,41 @@ describe('UX-002: a lista e o total não piscam enquanto a resposta não chega',
     expect(listText(root)).not.toContain('aguardando sincronizar');
   });
 
+  it('does not double the row when the in-flight reread already brings the created entry (POST reached the server before the GET)', async () => {
+    const first = gate();
+    fetchState.gates.push(first.gate);
+    setOffline({ items: [localCreate()] });
+    const root = await renderScreen();
+    await act(async () => {
+      first.deferred.resolve({ rows: [firstExpense] });
+      await flushMicrotasks();
+    });
+    expect(listText(root)).toContain('Padaria ficticia');
+
+    // Leitura pedida (a tela pode estar a ir para /create) e a fila confirma antes de ela responder.
+    const reread = gate();
+    fetchState.gates.push(reread.gate);
+    const control = root.container.queryAll(instance => instance.type === 'RefreshControl', { includeSelf: true })[0]!;
+    await act(async () => {
+      control.props.onRefresh?.();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      setOffline({ items: [] });
+      await flushMicrotasks();
+    });
+    // A resposta já traz o lançamento criado (o POST chegou ao servidor antes do GET): a linha em
+    // espera sai no mesmo quadro, senão apareceriam duas linhas e o total somaria duas vezes.
+    await act(async () => {
+      reread.deferred.resolve({ rows: [firstExpense, { id: 'expense-9', description: 'Padaria ficticia', amount: 25, transactionDate: `${localMonth()}-24`, category: 'FOOD', updatedAt: `${localMonth()}-24T10:00:05Z` }] });
+      await flushMicrotasks();
+    });
+    const text = getAllText(root);
+    expect(text.split('Padaria ficticia').length - 1).toBe(1);
+    expect(text).toContain('Despesas registradas no mês | R$ 148,45');
+    expect(listText(root)).not.toContain('aguardando sincronizar');
+  });
+
   it('a cancelled local create (removed on purpose) leaves no ghost row behind', async () => {
     const first = gate();
     fetchState.gates.push(first.gate);
