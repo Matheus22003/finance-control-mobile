@@ -339,12 +339,12 @@ async function press(root: Root, text: string, index = 0) {
   });
 }
 
-/** Trecho da lista "Lançamentos do mês": entre o título e o cartão de Pendências (ou a seção seguinte). */
+/** Trecho da lista "Lançamentos do mês": do título até à seção seguinte (o cartão de Pendências vem antes). */
 function listText(root: Root): string {
-  const text = getAllText(root);
-  const afterTitle = text.split('Lançamentos do mês')[1]!;
-  const cut = afterTitle.search(/ \| (Pendências \(|Orçamento mensal)/);
-  return cut < 0 ? afterTitle : afterTitle.slice(0, cut);
+  const text = getAllText(root).split('Lançamentos do mês')[1];
+  if (text === undefined) return '';
+  const cut = text.search(/ \| Orçamento mensal/);
+  return cut < 0 ? text : text.slice(0, cut);
 }
 
 /** Texto visível da lista de lançamentos (o cartão de Pendências fica fora). */
@@ -1331,21 +1331,28 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     });
   });
 
-    it('renders Pendencias only after the list card, so with 0, 1 or N pendencias nothing is inserted above or inside the month list; all info and actions stay', async () => {
-      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O que está acima
-      // do cartão de Pendências (topo, hero, Importar PDF, título e cartão de "Lançamentos do mês")
-      // tem de ser o MESMO conjunto de blocos, na mesma ordem, com 0, 1 e N pendências: o cartão de
-      // Pendências é irmão DEPOIS do cartão da lista, nunca antes nem dentro dele. É isso que mantém
-      // as linhas do mês nas mesmas coordenadas Y (a medida em pixels no aparelho é do roteiro R7).
+    it('renders Pendencias right after the hero, before the month list, so the size of the list never pushes the card off screen; all info and actions stay', async () => {
+      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O cartão de
+      // Pendências fica entre o "Importar PDF" e o título "Lançamentos do mês": assim o tamanho da
+      // lista do mês nunca o empurra para fora do ecrã (defeito (ii) da U6-3, medido no M30 com 3
+      // linhas: cabeçalho a y=1843, fora do fundo). Com 0 pendências nada muda; com 1 ou N é o
+      // mesmo bloco, no mesmo lugar, e as linhas do mês continuam nas mesmas coordenadas.
       const kids = (root: Root): TestInstance[] => root.container
         .queryAll(instance => instance.type === 'Screen', { includeSelf: true })[0]!
         .children.filter((child): child is TestInstance => typeof child !== 'string');
       const texts = (root: Root): string[] => getAllText(root).split(' | ');
-      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem: topo, hero, Importar PDF, título, linhas. */
+      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem, sem o cartão de Pendências. */
       const aboveAndList = (root: Root): string[] => {
         const out: string[] = [];
+        let insideCard = false;
         for (const part of texts(root)) {
-          if (part.startsWith('Pendências (') || part.includes('Orçamento mensal')) break;
+          if (part.includes('Orçamento mensal')) break;
+          if (part.startsWith('Pendências (')) { insideCard = true; continue; }
+          if (insideCard) {
+            // O cartão termina quando chega o título da lista (o único bloco que vem depois dele).
+            if (part === 'Lançamentos do mês') insideCard = false;
+            else continue;
+          }
           out.push(part);
         }
         return out;
@@ -1410,13 +1417,17 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       expect(getAllText(root)).not.toContain('Pendências');
       await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       const one = stack(root);
-      // O único bloco novo no empilhamento é o cartão de Pendências, um irmão depois do cartão da
-      // lista: hero e lista continuam nos mesmos índices e os blocos até a lista são idênticos.
+      // O único bloco novo no empilhamento é o cartão de Pendências, entre o "Importar PDF" e o
+      // título da lista: o hero não se move e nada entra dentro do cartão da lista.
       expect(one.hero).toBe(without.hero);
-      expect(one.list).toBe(without.list);
-      expect(one.before).toEqual(without.before);
-      expect(one.pending).toBe(without.list + 1);
-      expect(one.pendingText).toBe(without.list + 1);
+      // O cartão entra entre o Importar PDF e o título da lista: a lista desce um lugar no
+      // empilhamento, e é isso que impede o bloco de ser empurrado para fora do ecrã.
+      expect(one.list).toBe(without.list + 1);
+      // O cartão entra logo a seguir ao "Importar PDF" (sem lista vazia, índice 5) e a lista desce
+      // um lugar: é o mesmo bloco com 1 e com N pendências, e nunca abaixo do cartão da lista.
+      expect(one.pending).toBe(without.list - 1);
+      expect(one.before[one.pending]).toContain('Pendências (1)');
+      expect(one.pendingText).toBe(without.list - 1);
       expect(one.size).toBe(without.size + 1);
       expect(aboveAndList(root)).toEqual(baseline);
       // A linha do mês é renderizada exatamente igual à de 0 pendências: o cartão de Pendências não
@@ -1424,8 +1435,8 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       expect(monthRows(root)).toEqual(rowsWithout);
       let text = getAllText(root);
       expect(text).toContain('Pendências (1)');
-      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Onibus ficticio'));
-      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
+      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Importar PDF'));
+      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
 
       // N pendências (3): uma criação de outro mês, uma remoção que falhou e uma em conflito.
       // Nenhuma tira linha do mês. Os três estados (aguardando, não sincronizou, conflito) e as
@@ -1445,12 +1456,11 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       });
       const many = stack(root);
       expect(many.hero).toBe(without.hero);
-      expect(many.list).toBe(without.list);
-      expect(many.before).toEqual(without.before);
-      expect(many.pending).toBe(without.list + 1);
-      expect(many.pendingText).toBe(without.list + 1);
-      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar: não cresce o que está
-      // acima da lista. Os outros filhos a mais ficam todos no fim da tela, depois do orçamento:
+      expect(many.list).toBe(without.list + 1);
+      expect(many.pending).toBe(without.list - 1);
+      expect(many.pendingText).toBe(without.list - 1);
+      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar. Os outros filhos a mais
+      // ficam todos no fim da tela, depois do orçamento:
       // o diálogo de conflito (abre sozinho quando a remoção em conflito chega) e o aviso único
       // do design system para a remoção que falhou (nomeia o lançamento). Nenhum deles entra na
       // lista nem acima dela: são Modais sobrepostos, fora do empilhamento do mês.
@@ -1663,8 +1673,8 @@ describe('finances list with the offline queue', () => {
     expect(text).not.toContain(money(133.45));
     expect(text).not.toContain('Removido');
     expect(text).not.toContain('Removendo…');
-    // Pendências fica depois da lista de lançamentos (não empurra as linhas do mês).
-    expect(text.indexOf('Lançamentos do mês')).toBeLessThan(text.indexOf('Pendências (1)'));
+    // Pendências fica antes da lista de lançamentos: com a lista longa não sai do ecrã.
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
     expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
     // Nenhum botão travado: o vizinho continua visual e semanticamente normal e é removível.
     const neighbor = pressables(root, 'Remover Onibus ficticio')[0]!;

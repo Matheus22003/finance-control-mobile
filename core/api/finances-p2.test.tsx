@@ -139,19 +139,19 @@ function getAllText(root: Root): string {
     .replace(/\u00a0/g, ' ');
 }
 
-/** Texto do cartão da lista de lançamentos (entre "Lançamentos do mês" e a seção seguinte). */
+/** Texto do cartão da lista de lançamentos (do título até à seção seguinte; Pendências vem antes). */
 function listText(root: Root): string {
-  const text = getAllText(root);
-  const afterTitle = text.split('Lançamentos do mês')[1]!;
-  const cut = afterTitle.search(/ \| (Pendências \(|Orçamento mensal)/);
-  return cut < 0 ? afterTitle : afterTitle.slice(0, cut);
+  const text = getAllText(root).split('Lançamentos do mês')[1];
+  if (text === undefined) return '';
+  const cut = text.search(/ \| Orçamento mensal/);
+  return cut < 0 ? text : text.slice(0, cut);
 }
 
 function pendenciasText(root: Root): string {
   const text = getAllText(root);
   const start = text.indexOf('Pendências (');
   if (start < 0) return '';
-  const end = text.indexOf(' | Orçamento mensal', start);
+  const end = text.indexOf(' | Lançamentos do mês', start);
   return text.slice(start, end < 0 ? undefined : end);
 }
 
@@ -456,6 +456,46 @@ describe('UX-002: a lista e o total não piscam enquanto a resposta não chega',
     expect(text).toContain('Despesas registradas no mês | R$ 123,45');
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); await flushMicrotasks(); });
     expect(getAllText(root)).not.toContain('Padaria ficticia');
+  });
+});
+
+describe('U6-3 (ii): o tamanho da lista do mês não empurra o cartão de Pendências', () => {
+  it('keeps the card and its actions above the month list, so a long month does not push them off screen', async () => {
+    // Defeito medido no M30 (ORDEM 45): com 3 linhas no mês o cabeçalho do cartão caía a y=1843,
+    // abaixo do fundo do ecrã, e «Tentar de novo»/«Descartar» a y=1339 só apareciam a rolar. O
+    // cartão tem de estar ANTES do cartão da lista: assim nenhuma linha o empurra.
+    fetchState.expenses = [
+      firstExpense,
+      { ...firstExpense, id: 'expense-2', description: 'Onibus ficticio', amount: 10, transactionDate: `${localMonth()}-23`, category: 'TRANSPORT' },
+      { ...firstExpense, id: 'expense-3', description: 'Padaria ficticia', amount: 7.5, transactionDate: `${localMonth()}-22`, category: 'FOOD' },
+    ];
+    const root = await renderScreen();
+    const failing = {
+      op: 'create' as const,
+      id: 'local:1',
+      resource: 'expense' as const,
+      payload: { description: 'Cinema ficticio', amount: 40, transactionDate: `${localMonth()}-24`, category: 'LEISURE' },
+      idempotencyKey: 'chave-1',
+      createdAt: `${localMonth()}-24T10:00:00Z`,
+      status: 'failed' as const,
+      attempts: 4,
+      error: 'O servidor não respondeu corretamente. Tente de novo mais tarde.',
+      errorKind: 'retryable' as const,
+    };
+    await act(async () => { setOffline({ items: [failing] }); await flushMicrotasks(); });
+
+    const text = getAllText(root);
+    expect(text).toContain('Pendências (1)');
+    // O cartão inteiro, com as acções, vem antes do título da lista do mês.
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
+    expect(text.indexOf('Tentar de novo: Cinema ficticio')).toBeLessThan(text.indexOf('Lançamentos do mês'));
+    expect(text.indexOf('Descartar: Cinema ficticio')).toBeLessThan(text.indexOf('Lançamentos do mês'));
+    // E antes do que cresce com o mês: as linhas do servidor.
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Mercado ficticio'));
+    // Nada foi perdido: as três linhas do mês continuam lá, com as suas acções.
+    expect(text).toContain('Onibus ficticio');
+    expect(text).toContain('Padaria ficticia');
+    expect(getAllText(root)).toContain('Remover');
   });
 });
 
