@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -14,6 +14,7 @@ import { formatMonth, localDate, localMonth, shiftMonth } from '@/core/finance/m
 import { isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
+import { evaluatePendingCard, type PendingCardEvaluation, type PendingCardState } from '@/core/offline/pendencias';
 import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
 import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -45,8 +46,9 @@ export default function Finances() {
   const [budget, setBudgetState] = useState<MonthlyBudget | null>(null);
   // O orçamento carregado é do mês em `budgetMonth`; se a leitura do mês selecionado falhar, o
   // cartão não reaproveita o número do mês anterior (nem some como se não houvesse orçamento).
-  // O erro é guardado com o mês a que se refere.
-  const budgetMonth = useRef(selectedMonth);
+  // O erro é guardado com o mês a que se refere. Começa vazio: até a primeira leitura chegar o
+  // mês ainda não está pronto (nada de "Nenhum orçamento definido" antes de perguntar ao servidor).
+  const budgetMonth = useRef('');
   const [budgetErrorMonth, setBudgetErrorMonth] = useState<string | null>(null);
   const [goals, setGoals] = useState<FinancialGoal[]>([]);
   const [recurring, setRecurring] = useState<RecurringTransaction[]>([]);
@@ -62,9 +64,10 @@ export default function Finances() {
   // deixar as linhas do mês anterior sob o rótulo novo, as linhas antigas são descartadas e a tela
   // mostra o aviso de erro com a opção de tentar de novo. `entriesMonth` diz a que mês pertencem as
   // linhas em `entries` (só são desenhadas quando batem com o mês selecionado); o erro é guardado
-  // com o mês a que se refere.
+  // com o mês a que se refere. Começa vazio: enquanto a primeira leitura não chega, o mês não
+  // está pronto (indicador de carga e total "—", nunca R$ 0,00 nem "Nenhum lançamento").
   const [loadErrorMonth, setLoadErrorMonth] = useState<string | null>(null);
-  const entriesMonth = useRef(selectedMonth);
+  const entriesMonth = useRef('');
   const [saving, setSaving] = useState(false);
   // Saída otimista: ids que saíram da lista e do total no toque e ainda não voltaram. O envio
   // é o de sempre (offline.removeEntry -> fila -> DELETE); o estado existe só para o render.
@@ -95,6 +98,22 @@ export default function Finances() {
   // linha (o que muda de y quando o vizinho sobe). É o que dá ao fusível a posição da faixa.
   const rowBandRef = useRef(new Map<string, { y: number; height: number }>());
   const [discardTarget, setDiscardTarget] = useState<OfflineItem | null>(null);
+  // UX-002: linhas que a fila já confirmou (criação ou edição) e que seguem visíveis sem selo até a
+  // releitura do mês trazer a versão do servidor. Sem isso a linha some (ou volta ao conteúdo
+  // antigo) no instante em que o item sai da fila, e o total pisca antes de a resposta chegar.
+  // O mapa vive num ref e é atualizado no próprio render (derivado de `offline.items`): a linha
+  // confirmada troca de "na fila" para "em espera de leitura" no mesmo quadro, sem um commit
+  // intermediário em que ela desapareça.
+  const handoffRef = useRef(new Map<string, { item: OfflineItem; seq: number }>());
+  // Contador de leituras do mês: uma linha em espera só sai quando uma leitura começada DEPOIS da
+  // confirmação responder (comparação por sequência, não por relógio).
+  const loadSeqRef = useRef(0);
+  // Criações/edições já vistas na fila (último estado conhecido). Serve para reconhecer o instante
+  // em que uma delas sai da fila porque foi confirmada, sem que a lista do servidor tenha chegado.
+  const trackedSyncRef = useRef(new Map<string, OfflineItem>());
+  // Itens que o utilizador mandou sair de propósito (Descartar, conflito resolvido pelo servidor,
+  // criação local removida): sair da fila não deve deixar linha em espera na lista.
+  const suppressedHandoffRef = useRef(new Set<string>());
   const [notice, showNotice, closeNotice] = useNoticeDialog();
   const [conflictTarget, setConflictTarget] = useState<ConflictTarget | null>(null);
   const itemsRef = useRef(offline.items);
@@ -104,6 +123,9 @@ export default function Finances() {
 
   const load = useCallback(async () => {
     const requestId = ++loadRequestId.current;
+    // Leitura começada agora: só ela pode substituir as linhas em espera de confirmações
+    // anteriores. Uma resposta que já estava em voo quando a fila confirmou é velha e não as toca.
+    const startedSeq = ++loadSeqRef.current;
     const results = await Promise.allSettled([
       authorizedRequest(token => getTransactions(token, selectedMonth)),
       authorizedRequest(token => getBudget(token, selectedMonth)),
@@ -118,6 +140,13 @@ export default function Finances() {
       entriesMonth.current = selectedMonth;
       // Se o servidor voltou a devolver um item já confirmado como removido, ele volta a ser removível.
       for (const item of transactions.value) confirmedRemovalsRef.current.delete(item.id);
+      // A resposta do mês já traz o que foi confirmado pela fila antes desta leitura começar: as
+      // linhas em espera saem junto com a troca da lista, no mesmo quadro, para não haver dois
+      // instantes nem contagem dupla. Uma confirmação que chega depois de a leitura começar fica.
+      for (const [id, entry] of [...handoffRef.current]) {
+        if (entry.seq < startedSeq) handoffRef.current.delete(id);
+      }
+      suppressedHandoffRef.current.clear();
       setEntries(transactions.value);
       setLoadErrorMonth(null);
     } else if (entriesMonth.current !== selectedMonth) {
@@ -171,21 +200,55 @@ export default function Finances() {
         ? `${money(budget.totalSpent)} gastos de ${money(budget.totalPlanned)}`
         : 'Nenhum orçamento definido';
   const budgetCategories = budgetReady && budget ? budget.categories : [];
-  const rows = useMemo(
-    () => buildFinanceRows(monthReady ? entries : [], offline.items, selectedMonth),
-    [monthReady, entries, offline.items, selectedMonth],
-  );
+  // UX-002 (drenagem): derivação síncrona no render, sem efeito nem commit intermediário. Um item
+  // de criação/edição visto a ser enviado que sai da fila sem ter falhado e sem o utilizador o ter
+  // mandado embora foi confirmado: a linha fica em espera (sem selo, contada uma única vez) até uma
+  // leitura do mês começada depois da confirmação trazer a versão do servidor.
+  const queueSync = new Map<string, OfflineItem>();
+  for (const item of offline.items) if (item.op === 'create' || item.op === 'update') queueSync.set(item.id, item);
+  for (const [id, item] of queueSync) {
+    trackedSyncRef.current.set(id, item);
+    // Voltou à fila (ex.: "Tentar de novo" depois de uma falha): a supressão antiga já não vale.
+    suppressedHandoffRef.current.delete(id);
+  }
+  for (const id of [...handoffRef.current.keys()]) if (queueSync.has(id)) handoffRef.current.delete(id);
+  for (const [id, item] of [...trackedSyncRef.current]) {
+    if (queueSync.has(id) || handoffRef.current.has(id)) continue;
+    if (item.status !== 'pending' && item.status !== 'sending') { trackedSyncRef.current.delete(id); continue; }
+    if (suppressedHandoffRef.current.has(id)) { trackedSyncRef.current.delete(id); continue; }
+    handoffRef.current.set(id, { item, seq: loadSeqRef.current });
+    trackedSyncRef.current.delete(id);
+  }
+  const handoffItems: OfflineItem[] = [];
+  const handoffRowIds = new Set<string>();
+  for (const { item } of handoffRef.current.values()) {
+    handoffItems.push({ ...item, status: 'sending' });
+    handoffRowIds.add(item.op === 'create' ? item.id : item.serverId);
+  }
+  const rows = buildFinanceRows(monthReady ? entries : [], [...handoffItems, ...offline.items], selectedMonth)
+    .map(row => (handoffRowIds.has(row.id) ? { ...row, badge: undefined } : row));
   // Lista visível: as linhas do mês menos as que saíram em otimismo no toque (e só voltam se o
   // envio falhar). Sem selo "Removendo…", sem linha "Removido", sem espaço reservado e sem
   // disabled/opacity em nenhum botão.
-  const displayRows = useMemo<FinanceRow[]>(
-    () => rows.filter(row => !optimisticIds.has(row.id)),
-    [rows, optimisticIds],
-  );
+  const displayRows: FinanceRow[] = rows.filter(row => !optimisticIds.has(row.id));
   // O total acompanha exatamente o que está visível: cai no toque pelo valor da linha e é
   // restaurado se a remoção falhar.
-  const expenseTotal = useMemo(() => sumExpenses(displayRows), [displayRows]);
+  const expenseTotal = sumExpenses(displayRows);
   const totalKnown = monthReady && !loadError;
+  // UX-006 — o cartão de Pendências só aparece quando há algo que o utilizador precise de ver:
+  // falta de rede, falha, conflito ou espera de nova tentativa (na hora) e envio online que passa
+  // do limite declarado (PENDING_CARD_DELAY_MS). O relógio é reavaliado no prazo devolvido pelo
+  // módulo puro, sem intervalo a correr.
+  const [pendingTick, setPendingTick] = useState(0);
+  const pendingCardStateRef = useRef<PendingCardState>({});
+  const pendingCard: PendingCardEvaluation = evaluatePendingCard(pendingCardStateRef.current, offline.items, offline.online, Date.now());
+  pendingCardStateRef.current = pendingCard.state;
+  const pendingVisible = pendingCard.visible;
+  useEffect(() => {
+    if (pendingCard.nextDeadline === null) return;
+    const timer = setTimeout(() => setPendingTick(tick => tick + 1), Math.max(0, pendingCard.nextDeadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [pendingCard.nextDeadline, pendingTick]);
 
   // Avisa uma vez quando uma operação da fila termina em "não sincronizou". O que já estava
   // falhando quando a tela abriu não dispara aviso de novo: fica nas Pendências e no selo.
@@ -238,6 +301,10 @@ export default function Finances() {
   async function resolveConflict(choice: ConflictChoice) {
     if (!conflictTarget) return;
     const target = conflictTarget;
+    // Escolhas que tiram o item da fila sem o enviar (fica a versão do servidor, ou a do celular
+    // vira outro lançamento) não deixam linha em espera: o conteúdo em tela volta a ser o do
+    // servidor, que a releitura logo abaixo confirma.
+    if (choice.type !== 'use-local') suppressedHandoffRef.current.add(target.itemId);
     const result = await offline.resolveConflict(target.itemId, choice);
     if (result === 'failed') {
       const updated = itemsRef.current.find(item => item.id === target.itemId);
@@ -360,6 +427,10 @@ export default function Finances() {
       ];
     }
     const { entry, resource } = row;
+    // Remoção a pedido do utilizador: se uma criação/edição desta linha sair da fila por causa
+    // dele (criação local cancelada, edição sem envio que a remoção arrastou), nada fica em espera.
+    if (row.local) suppressedHandoffRef.current.add(id);
+    else if (row.item?.op === 'update') suppressedHandoffRef.current.add(row.item.id);
     // Saída imediata: a linha some e o total cai neste mesmo quadro; o envio é o de sempre.
     applyOptimistic(new Set(optimisticRef.current).add(id));
     void (async () => {
@@ -417,23 +488,23 @@ export default function Finances() {
   async function removeRecurring(item: RecurringTransaction) { try { await authorizedRequest(token => deleteRecurring(token, item.id)); await load(); } catch { showNotice('Não foi possível remover a recorrência', 'Tente novamente.'); } }
 
   return <Screen refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
-    <Brand /><View><Text style={[s.title, { color: colors.text }]}>Planejamento</Text><Text style={[s.muted, { color: colors.textMuted }]}>Orçamento, metas e futuro financeiro em um só lugar.</Text></View>
+    <Brand /><View><Text style={[s.title, { color: colors.text }]}>Finanças</Text><Text style={[s.muted, { color: colors.textMuted }]}>Lançamentos, orçamento, metas e projeções.</Text></View>
     <View style={[s.hero, { backgroundColor: colors.primary }]}><Text style={[s.heroLabel, { color: colors.onPrimary }]}>Despesas registradas no mês</Text><Text style={[s.heroValue, { color: colors.onPrimary }]}>{totalKnown ? money(expenseTotal) : '—'}</Text><View style={s.monthRow}><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, -1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>‹</Text></Pressable><Text style={[s.monthLabel, { color: colors.onPrimary }]}>{formatMonth(selectedMonth)}</Text><Pressable onPress={() => setSelectedMonth(shiftMonth(selectedMonth, 1))}><Text style={[s.monthButton, { color: colors.onPrimary }]}>›</Text></Pressable></View></View>
     <Pressable accessibilityRole="button" onPress={() => router.push('/import-pdf')} style={[s.cta, { backgroundColor: colors.primarySoft }]}><Text style={[s.ctaText, { color: colors.text }]}>Importar PDF</Text></Pressable>
-    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{loadError ? <View style={s.loadError}><Text accessibilityRole="alert" style={[s.name, { color: colors.text }]}>Não foi possível carregar os lançamentos</Text><Text style={[s.muted, { color: colors.textMuted }]}>A lista e o total de {formatMonth(selectedMonth)} não puderam ser atualizados agora. Verifique a conexão e tente de novo.</Text><Pressable accessibilityRole="button" accessibilityLabel="Tentar carregar os lançamentos de novo" onPress={() => { setLoading(true); void load(); }} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable></View> : displayRows.length ? displayRows.map(row => {
+    <SectionTitle title="Lançamentos do mês" colors={colors} /><View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>{(loadError || displayRows.length) ? <>{loadError ? <View style={s.loadError}><Text accessibilityRole="alert" style={[s.name, { color: colors.text }]}>Não foi possível carregar os lançamentos</Text><Text style={[s.muted, { color: colors.textMuted }]}>A lista e o total de {formatMonth(selectedMonth)} não puderam ser atualizados agora. Verifique a conexão e tente de novo.</Text><Pressable accessibilityRole="button" accessibilityLabel="Tentar carregar os lançamentos de novo" onPress={() => { setLoading(true); void load(); }} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable></View> : null}{displayRows.map(row => {
       const entry = row.entry;
       const expense = row.resource === 'expense';
       const failed = row.badge?.status === 'failed';
       const canEdit = !failed && !row.conflict && (row.local ? row.item?.op === 'create' && row.item.status !== 'sending' : !row.item || (row.item.op === 'update' && row.item.status !== 'sending'));
       const canRemove = !failed && !row.conflict && row.item?.op !== 'delete' && !(row.local && row.item?.status === 'sending');
       return <View key={row.key} style={s.budgetRow} onLayout={event => { rowBandRef.current.set(row.id, { y: event.nativeEvent.layout.y, height: event.nativeEvent.layout.height }); }}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{entry.description}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{isoDateToBr(entry.transactionDate)}{expense ? ` · ${categoryLabel((entry as Expense).category)}` : ' · Receita'}</Text>{row.badge ? <View style={[s.badge, s.badgeInline, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{row.badge.label}</Text></View> : null}</View><Text style={[s.amount, { color: expense ? colors.danger : colors.positive }]}>{expense ? '− ' : '+ '}{money(entry.amount)}</Text>{canEdit ? <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${entry.description}`} onPress={() => router.push({ pathname: '/transaction-edit', params: { id: entry.id, kind: expense ? 'expense' : 'income' } })}><Text style={[s.link, { color: colors.primary }]}>Editar</Text></Pressable> : null}{canRemove ? <Pressable accessibilityRole="button" accessibilityLabel={`Remover ${entry.description}`} hitSlop={8} onPress={() => removeEntry(row)}><Text style={[s.remove, { color: colors.danger }]}>Remover</Text></Pressable> : null}</View>;
-    }) : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
+    })}</> : monthReady ? <Text style={[s.muted, { color: colors.textMuted }]}>Nenhum lançamento neste mês.</Text> : <ActivityIndicator color={colors.primary} />}</View>
 
-    {offline.items.length > 0 ? <View testID="pendencias">
+    {pendingVisible.length > 0 ? <View testID="pendencias">
       <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({offline.items.length})</Text>
+        <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({pendingVisible.length})</Text>
         <Text style={[s.muted, { color: colors.textMuted }]}>{offline.online ? 'Estes lançamentos serão enviados ao servidor em instantes.' : 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.'}</Text>
-        {offline.items.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
+        {pendingVisible.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
           <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
           {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}
           {conflicted ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Resolver conflito: ${pendingTitle(item)}`} onPress={() => setConflictTarget({ itemId: item.id, operation: item.op === 'delete' ? 'remove' : 'edit', conflict: item.conflict! })} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Resolver conflito</Text></Pressable></View> : failed ? <View style={s.pendingActions}><Pressable accessibilityRole="button" accessibilityLabel={`Tentar de novo: ${pendingTitle(item)}`} onPress={() => void offline.retry(item.id)} style={[s.pendingButton, { backgroundColor: colors.primary }]}><Text style={[s.pendingButtonText, { color: colors.onPrimary }]}>Tentar de novo</Text></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`Descartar: ${pendingTitle(item)}`} onPress={() => setDiscardTarget(item)} style={[s.pendingButton, { borderColor: colors.borderStrong, backgroundColor: colors.surface }]}><Text style={[s.pendingButtonText, { color: colors.text }]}>Descartar</Text></Pressable></View> : null}
@@ -458,7 +529,7 @@ export default function Finances() {
             : 'O lançamento continua na sua lista e não será removido.'}
       confirmLabel="Descartar"
       cancelLabel="Voltar"
-      onConfirm={() => { const target = discardTarget; setDiscardTarget(null); if (target) void offline.discard(target.id); }}
+      onConfirm={() => { const target = discardTarget; setDiscardTarget(null); if (target) { suppressedHandoffRef.current.add(target.id); void offline.discard(target.id); } }}
       onCancel={() => setDiscardTarget(null)}
     />
     <ConflictDialog
