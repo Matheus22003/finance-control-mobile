@@ -1,4 +1,4 @@
-import type { PropsWithChildren, ReactElement } from 'react';
+import type { PropsWithChildren, ReactElement, ReactNode } from 'react';
 import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import type { RefreshControlProps, ScrollViewProps } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -11,6 +11,8 @@ type ScreenProps = PropsWithChildren<{
   avoidKeyboard?: boolean;
   keyboardShouldPersistTaps?: ScrollViewProps['keyboardShouldPersistTaps'];
   keyboardDismissMode?: ScrollViewProps['keyboardDismissMode'];
+  /** Ação fixa no rodapé, fora da área que rola: com avoidKeyboard ela fica logo acima do teclado. */
+  footer?: ReactNode;
 }>;
 
 export function Screen({
@@ -19,6 +21,7 @@ export function Screen({
   avoidKeyboard = false,
   keyboardShouldPersistTaps = 'handled',
   keyboardDismissMode = 'none',
+  footer,
 }: ScreenProps) {
   const colors = palette[useColorScheme() ?? 'light'];
 
@@ -36,6 +39,7 @@ export function Screen({
         >
           <View style={styles.content}>{children}</View>
         </ScrollView>
+        {footer != null ? <View style={styles.footer}>{footer}</View> : null}
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -46,4 +50,5 @@ const styles = StyleSheet.create({
   keyboardAvoiding: { flex: 1 },
   scroll: { flexGrow: 1 },
   content: { flexGrow: 1, padding: 20, gap: 16 },
+  footer: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 12 },
 });

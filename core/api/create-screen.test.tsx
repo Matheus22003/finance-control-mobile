@@ -18,6 +18,7 @@ const testState = vi.hoisted(() => ({
   back: vi.fn(),
   replace: vi.fn(),
   submitCreate: vi.fn(),
+  keyboardDismiss: vi.fn(),
 }));
 
 vi.mock('@/core/offline/context', async () => {
@@ -47,6 +48,7 @@ vi.mock('react-native', async () => {
     ActivityIndicator: host('ActivityIndicator'),
     Modal: host('Modal'),
     Alert: { alert: testState.alert },
+    Keyboard: { dismiss: testState.keyboardDismiss },
     Pressable: host('Pressable'),
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
@@ -59,9 +61,19 @@ vi.mock('expo-router', () => ({
   Redirect: () => null,
   router: { back: testState.back, replace: testState.replace },
 }));
+// O dublê do Screen repassa as props para o host (dá para conferir o que a tela pediu) e desenha o
+// rodapé fixo num nó próprio, irmão do conteúdo, como o Screen real faz fora do ScrollView.
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');
-  return { Screen: ({ children }: { children?: ReactNode }) => React.createElement('Screen', null, children) };
+  return {
+    Screen: ({ children, footer, ...props }: { children?: ReactNode; footer?: ReactNode; [key: string]: unknown }) =>
+      React.createElement(
+        'Screen',
+        props,
+        children,
+        footer == null ? null : React.createElement('View', { testID: 'screen-footer' }, footer),
+      ),
+  };
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
 vi.mock('@/core/auth/auth-context', () => ({
@@ -168,6 +180,7 @@ describe('new transaction screen', () => {
     testState.replace.mockReset();
     testState.submitCreate.mockReset();
     testState.submitCreate.mockResolvedValue('sent');
+    testState.keyboardDismiss.mockReset();
   });
 
   afterEach(async () => {
@@ -341,5 +354,80 @@ describe('new transaction screen', () => {
     expect(noticeModal(root)).toBeNull();
     // O cartão de aviso fica no fim da tela, sobre a folha do formulário, sem removê-la.
     expect(getAllText(root)).toContain('Novo lançamento');
+  });
+});
+
+describe('UX-001: Salvar lançamento acima do teclado no Novo lançamento', () => {
+  beforeEach(() => {
+    testState.accessToken = 'token';
+    testState.refresh.mockReset();
+    testState.alert.mockReset();
+    testState.replace.mockReset();
+    testState.submitCreate.mockReset();
+    testState.submitCreate.mockResolvedValue('sent');
+    testState.keyboardDismiss.mockReset();
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('fixa o Salvar lançamento no rodapé do Screen, fora da área que rola, e pede o Screen que fuja do teclado', async () => {
+    const root = await renderScreen();
+
+    const screen = root.container.queryAll(instance => instance.type === 'Screen', { includeSelf: true })[0];
+    expect(screen).toBeDefined();
+    // O Screen real (components/Screen.tsx) só levanta o rodapé acima do teclado quando avoidKeyboard está ligado.
+    expect(screen!.props.avoidKeyboard).toBe(true);
+    // Um toque em Salvar com o teclado aberto precisa chegar ao botão, não só fechar o teclado.
+    expect(screen!.props.keyboardShouldPersistTaps).toBe('always');
+
+    // Um único botão Salvar, dentro do rodapé fixo (não no meio do formulário, atrás das teclas do teclado).
+    const saveButtons = root.container.queryAll(
+      instance => instance.props.accessibilityRole === 'button' && instance.props.accessibilityLabel === 'Salvar lançamento',
+      { includeSelf: true },
+    );
+    expect(saveButtons).toHaveLength(1);
+    const footers = root.container.queryAll(instance => instance.props.testID === 'screen-footer', { includeSelf: true });
+    expect(footers).toHaveLength(1);
+    const inFooter = footers[0]!.queryAll(instance => instance.props.accessibilityLabel === 'Salvar lançamento', { includeSelf: true });
+    expect(inFooter).toEqual([saveButtons[0]]);
+    // O rodapé é irmão do conteúdo rolável: nenhum campo do formulário vive dentro dele.
+    expect(footers[0]!.queryAll(instance => instance.type === 'TextInput', { includeSelf: true })).toHaveLength(0);
+    expect(footers[0]!.queryAll(instance => instance.props.accessibilityLabel === 'Descrição', { includeSelf: true })).toHaveLength(0);
+    // A folha do formulário continua inteira (sem redesenho): campos, chips e título seguem na tela.
+    expect(getAllText(root)).toContain('Novo lançamento');
+    expect(getAllText(root)).toContain('Salvar lançamento');
+    expect(input(root, 'Valor')).toBeDefined();
+    expect(input(root, 'Descrição')).toBeDefined();
+    expect(input(root, 'Data')).toBeDefined();
+  });
+
+  it('fecha o teclado ao tocar em Salvar lançamento e mantém o salvamento online', async () => {
+    stubFetch(() => json(created));
+    const root = await renderScreen();
+    await type(root, 'Valor', '10');
+    await type(root, 'Descrição', 'Mercado');
+    testState.keyboardDismiss.mockClear();
+
+    await press(root, 'Salvar lançamento');
+
+    expect(testState.keyboardDismiss).toHaveBeenCalledTimes(1);
+    expect(testState.submitCreate).toHaveBeenCalledTimes(1);
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
+  });
+
+  it('fecha o teclado antes de mostrar a validação e não chama a fila', async () => {
+    const root = await renderScreen();
+    await press(root, 'Salvar lançamento');
+
+    expect(testState.keyboardDismiss).toHaveBeenCalledTimes(1);
+    expect(testState.submitCreate).not.toHaveBeenCalled();
+    expect(noticeText(root)).toContain('Revise o lançamento');
   });
 });
