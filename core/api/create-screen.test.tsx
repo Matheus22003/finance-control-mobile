@@ -18,6 +18,8 @@ const testState = vi.hoisted(() => ({
   back: vi.fn(),
   replace: vi.fn(),
   submitCreate: vi.fn(),
+  /** Estado de rede que o mock de `useOffline` expõe (muda por teste). */
+  offline: false as boolean,
   keyboardDismiss: vi.fn(),
 }));
 
@@ -28,7 +30,8 @@ vi.mock('@/core/offline/context', async () => {
     ...actual,
     useOffline: () => React.useMemo(() => ({
       items: [],
-      online: true,
+      online: !testState.offline,
+      offline: testState.offline,
       hasPending: false,
       submitCreate: testState.submitCreate,
       removeEntry: async () => 'done',
@@ -180,6 +183,7 @@ describe('new transaction screen', () => {
     testState.replace.mockReset();
     testState.submitCreate.mockReset();
     testState.submitCreate.mockResolvedValue('sent');
+    testState.offline = false;
     testState.keyboardDismiss.mockReset();
   });
 
@@ -291,23 +295,42 @@ describe('new transaction screen', () => {
     // O aviso é o componente do design system, não o Alert nativo.
     expect(testState.alert).not.toHaveBeenCalled();
     expect(noticeModal(root)).toBeNull();
-    const band = discreetNotice(root);
-    expect(band).not.toBeNull();
-    const bandText = getTextContent(band!);
-    expect(bandText).toContain('Salvo no aparelho');
-    expect(bandText).toContain('Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.');
-    // Não bloqueante: a faixa não é um Modal (não trava a tela), o host deixa os toques passarem
-    // para fora do cartão (box-none), é anunciada em voz educada e tem só o botão opcional de fechar.
-    expect(band!.type).not.toBe('Modal');
-    expect(root.container.queryAll(instance => instance.props.pointerEvents === 'box-none' && getTextContent(instance).includes('Salvo no aparelho'), { includeSelf: true }).length).toBeGreaterThanOrEqual(1);
-    const polite = root.container.queryAll(instance => instance.props.accessibilityLiveRegion === 'polite' && getTextContent(instance).includes('Salvo no aparelho'), { includeSelf: true });
-    expect(polite).toHaveLength(1);
-    expect(bandText).not.toContain('Entendi');
-    // O app segue para Finanças (o aviso vive no layout raiz, fora da rota).
-    expect(testState.replace).toHaveBeenCalledWith('/finances');
-    // Pode ser dispensado sem esperar o tempo: o botão Fechar some com a faixa.
-    await press(root, 'Fechar aviso');
+    // U6-3 (iii): sem faixa por cima do cartão. O item guardado aparece em Finanças com o selo da
+    // fila, e o cartão de Pendências é quem explica o motivo, sem tapar nada.
     expect(discreetNotice(root)).toBeNull();
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
+  });
+
+  it('does not raise the bottom band at all when the entry stayed in the queue: the Pendências card is the one voice, so nothing covers it and nothing claims the wrong cause', async () => {
+    // U6-3 (iii): a faixa «Salvo no aparelho» (absoluta, a 132 px do fundo) era desenhada na mesma
+    // faixa do cartão de Pendências e tapava-o 6 s — e dizia «Sem conexão com o servidor agora»
+    // mesmo quando havia rede e o servidor tinha respondido 500 (item em espera, retryable). Quem
+    // explica é o cartão, na tela seguinte, com o motivo real da fila.
+    testState.offline = false;
+    testState.submitCreate.mockResolvedValue('queued');
+    const root = await renderScreen();
+
+    await type(root, 'Valor', '21');
+    await type(root, 'Descrição', 'Pizza ficticia');
+    await press(root, 'Salvar lançamento');
+
+    expect(discreetNotice(root)).toBeNull();
+    expect(getAllText(root)).not.toContain('Sem conexão');
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
+  });
+
+  it('also raises no band when the device really is offline: the card carries the honest connection text', async () => {
+    testState.offline = true;
+    testState.submitCreate.mockResolvedValue('queued');
+    const root = await renderScreen();
+
+    await type(root, 'Valor', '5');
+    await type(root, 'Descrição', 'Sorvete ficticio');
+    await press(root, 'Salvar lançamento');
+
+    expect(discreetNotice(root)).toBeNull();
+    expect(getAllText(root)).not.toContain('Sem conexão');
+    expect(testState.replace).toHaveBeenCalledWith('/finances');
   });
 
   it('shows the reason and stays on the form when the server refuses the entry', async () => {
