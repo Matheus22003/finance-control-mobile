@@ -9,6 +9,11 @@ import { OfflineNotice, useOfflineGate } from '@/components/OfflineNotice';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { createGroup, getFriends, getGroups, sendFriendRequest, type Friend, type Group } from '@/core/api/social-api';
+import {
+  FRIEND_REQUEST_SENT_MESSAGE,
+  FRIEND_REQUEST_SENT_TITLE,
+  friendRequestErrorMessage,
+} from '@/core/api/friend-request-messages';
 import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -73,9 +78,10 @@ export default function Friends() {
     try {
       await authorizedRequest(t => sendFriendRequest(t, email.trim()));
       setEmail('');
-      discreetNotice.show('Convite enviado', 'A pessoa receberá uma solicitação de amizade.');
-    } catch {
-      showNotice('Não foi possível convidar', 'Confira o e-mail e tente novamente.');
+      // P6: o servidor não diz se o endereço tem conta, por isso o app confirma só o recebimento.
+      discreetNotice.show(FRIEND_REQUEST_SENT_TITLE, FRIEND_REQUEST_SENT_MESSAGE);
+    } catch (error) {
+      showNotice('Não foi possível convidar', friendRequestErrorMessage(error));
     }
   }
 
