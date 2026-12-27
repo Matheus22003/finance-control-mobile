@@ -120,7 +120,7 @@ export default function DebtDetail() {
   return (
     <Screen>
       <Pressable onPress={() => router.back()}><Text style={[s.back, { color: colors.primary }]}>‹ Voltar</Text></Pressable>
-      {payBlocked ? <Text style={[s.muted, { color: colors.warning }]}>{READ_ONLY_DEBT_DETAIL_TEXT}</Text> : null}
+      {payBlocked ? <Text style={[s.muted, { color: colors.warning }]}>{`${READ_ONLY_DEBT_DETAIL_TEXT} ${needsNetworkNotice('registrar o pagamento')}`}</Text> : null}
       <View>
         <Text style={[s.title, { color: colors.text }]}>{debt.description}</Text>
         <Text style={[s.muted, { color: colors.textMuted }]}>{categoryLabel(debt.category)} · {debt.status === 'PAID' ? 'Quitada' : 'Em aberto'}</Text>

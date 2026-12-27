@@ -327,7 +327,7 @@ export default function Reports() {
             {exporting ? <ActivityIndicator color="#fff" /> : <Text style={s.exportText}>Exportar CSV</Text>}
           </Pressable>
           {localOnly ? (
-            <Text style={[s.muted, { color: colors.textMuted }]}>{READ_ONLY_REPORTS_TEXT}</Text>
+            <Text style={[s.muted, { color: colors.textMuted }]}>{`${READ_ONLY_REPORTS_TEXT} ${needsNetworkNotice('exportar o relatório em CSV')}`}</Text>
           ) : isOffline ? (
             <Text style={[s.muted, { color: colors.textMuted }]}>
               Exportar CSV precisa de internet. Os números acima continuam disponíveis para consulta.

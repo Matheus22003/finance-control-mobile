@@ -357,7 +357,7 @@ export default function TransactionEdit() {
           ) : null}
 
           {offlineAction ? <OfflineNotice message={offlineAction} /> : null}
-          {localOnly ? <Text style={[styles.label, { color: colors.warning }]}>{READ_ONLY_CONVERSION_TEXT}</Text> : null}
+          {localOnly ? <Text style={[styles.label, { color: colors.warning }]}>{`${READ_ONLY_CONVERSION_TEXT} ${needsNetworkNotice('trocar o tipo do lançamento')}`}</Text> : null}
 
           <Pressable
             accessibilityRole="button"

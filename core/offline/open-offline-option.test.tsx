@@ -24,6 +24,8 @@ const mem = vi.hoisted(() => ({
   installationId: 'inst-1',
   sessions: new Map<string, Record<string, unknown>>(),
   http: { calls: [] as string[], status: 200 },
+  // Porteira opcional da escrita em ficheiro: mantém a gravação em curso até ser aberta (B1c).
+  writeGate: null as Promise<void> | null,
 }));
 
 const USER_A = { id: 'user-a', email: 'a@example.invalid', displayName: 'Pessoa A' };
@@ -70,7 +72,10 @@ vi.mock('expo-file-system', () => {
       if (value === undefined) throw new Error('ficha inexistente');
       return value;
     }
-    async write(content: string) { mem.files.set(this.path, content); }
+    async write(content: string) {
+      if (mem.writeGate) await mem.writeGate;
+      mem.files.set(this.path, content);
+    }
     delete() { mem.files.delete(this.path); }
   }
   return { Directory, File, Paths: { document: '/documentos', cache: '/cache' } };
@@ -180,6 +185,7 @@ const defaultFetch = vi.fn(async (url: unknown) => {
 });
 
 beforeEach(() => {
+  mem.writeGate = null;
   mem.secure.clear();
   mem.files.clear();
   mem.directories.clear();
@@ -857,6 +863,50 @@ describe('item 14 — M2b: setOpenOffline(true) exercitado diretamente na sessã
     expect(snapshot!.openOfflineEnabled).toBe(false);
     expect(storedOption()).toBeNull();
     expect(authServer.mobileRefresh).toHaveBeenCalledTimes(1);
+    await close(root);
+  });
+});
+
+describe('item 14 — B1: a promessa de ligar só vale com os dados em disco; e a opção desligada nunca abre', () => {
+  it('B1: enquanto a gravação do retrato em disco não termina, ligar não resolve como ligado nem acende o interruptor (mata B1c)', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    let openGate!: () => void;
+    mem.writeGate = new Promise<void>(resolve => { openGate = resolve; });
+    let settled: { value?: boolean } = {};
+    const pending = snapshot!.setOpenOffline(true).then(value => { settled.value = value; return value; });
+    await flush(80);
+    // As leituras já chegaram, mas o ficheiro desta conta ainda não foi gravado: a promessa não resolveu
+    // e o estado publicado continua desligado. Quem fechar o app agora não fica com a opção «ligada» sem dados.
+    expect(settled.value).toBeUndefined();
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(await createReadCache().load('user-a')).toBeNull();
+    mem.writeGate = null;
+    openGate();
+    let value: boolean | undefined;
+    await act(async () => {
+      value = await pending;
+      await flush();
+    });
+    expect(value).toBe(true);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    expect((await createReadCache().load('user-a'))?.entries['/api/v1/dashboard']).toBeDefined();
+    await close(first);
+  });
+
+  it('B1/C1: um registo da opção desligado (enabled: false) não abre sessão local; pede login', async () => {
+    mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: false, user: USER_A }));
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/dashboard', { balance: 120 }, '2026-12-27T09:12:00.000Z');
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const root = await mount();
+    expect(snapshot!.isLocalOnly).toBe(false);
+    expect(snapshot!.accessToken).toBeNull();
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(localData!.stale).toBe(false);
+    // O registo desligado não serve para abrir nada (e não foi tocado).
+    expect(storedOption()?.enabled).toBe(false);
     await close(root);
   });
 });

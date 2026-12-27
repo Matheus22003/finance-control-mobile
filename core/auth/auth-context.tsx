@@ -275,7 +275,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
         // refresh token ainda guardado, abre com os dados locais desta conta.
         if (!isSessionRejected(error)) {
           const [option, refreshToken] = await Promise.all([readOpenOfflineOption(), getRefreshToken()]);
-          // B1: só abre sessão local com dados desta conta já guardados; sem eles, fica o login.
+          // C1/B1: só com a opção ligada (registo válido; padrão desligado = sem registo) e com dados
+          // desta conta já guardados; sem eles, fica o login como hoje.
           if (option && refreshToken) await openLocalSession(option);
         }
       } finally {

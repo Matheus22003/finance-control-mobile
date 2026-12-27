@@ -139,6 +139,7 @@ export default function Friends() {
       {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{READ_ONLY_FRIENDS_TEXT}</Text> : null}
       <View style={[s.card, { backgroundColor: c.surface, borderColor: c.border }]}>
         <Text style={[s.section, { color: c.text }]}>Convidar amigo</Text>
+        {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{needsNetworkNotice('enviar o convite de amizade')}</Text> : null}
         <TextInput value={email} onChangeText={setEmail} editable={!blocked} autoCapitalize="none" keyboardType="email-address" placeholder="email@exemplo.com" placeholderTextColor={c.textMuted} style={[s.input, { borderColor: c.border, color: c.text }, blocked && s.disabled]} />
         <Pressable accessibilityRole="button" accessibilityLabel="Enviar convite" accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => void invite()} style={[s.button, { backgroundColor: c.primary }, blocked && s.disabled]}>
           <Text style={s.buttonText}>Enviar convite</Text>
@@ -156,6 +157,7 @@ export default function Friends() {
       {!blocked && !loading && !friends.length ? <Text style={[s.muted, { color: c.textMuted }]}>Convide alguém para compartilhar dívidas e entrar em grupos.</Text> : null}
       <View style={[s.card, { backgroundColor: c.surface, borderColor: c.border }]}>
         <Text style={[s.section, { color: c.text }]}>Novo grupo</Text>
+        {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{needsNetworkNotice('criar o grupo')}</Text> : null}
         <TextInput value={groupName} onChangeText={setGroupName} editable={!blocked} placeholder="Ex.: Viagem de férias" placeholderTextColor={c.textMuted} style={[s.input, { borderColor: c.border, color: c.text }, blocked && s.disabled]} />
         <Pressable accessibilityRole="button" accessibilityLabel="Criar com amigos" accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => void makeGroup()} style={[s.button, { backgroundColor: c.primary }, blocked && s.disabled]}>
           <Text style={s.buttonText}>Criar com amigos</Text>

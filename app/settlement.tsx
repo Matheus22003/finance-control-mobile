@@ -90,7 +90,7 @@ export default function SettlementScreen() {
       <Text style={[s.title, { color: c.text }]}>Liquidação simplificada</Text>
       <Text style={[s.muted, { color: c.textMuted }]}>O Finance Control calcula o menor conjunto de transferências para fechar as dívidas abertas.</Text>
       {blocked ? <OfflineNotice message={offlineAction ?? 'calcular a liquidação e registrar transferências'} onRetry={retry} /> : null}
-      {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{READ_ONLY_SETTLEMENT_TEXT}</Text> : null}
+      {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{`${READ_ONLY_SETTLEMENT_TEXT} ${needsNetworkNotice('registrar a transferência')}`}</Text> : null}
       {!blocked && loading && !plan ? <ActivityIndicator color={c.primary} /> : !blocked && plan ? (
         <>
           <View style={[s.summary, { backgroundColor: c.primary }]}>

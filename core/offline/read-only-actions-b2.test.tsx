@@ -256,6 +256,7 @@ function installServer() {
     if (target.endsWith('/api/v1/dashboard')) return json({ balance: 120, totalIncome: 200, totalExpenses: 80 });
     if (target.includes('/finance/incomes')) return json([]);
     if (target.includes('/finance/expenses/expense-1')) return json({ id: 'expense-1', description: 'Mercado ficticio', amount: 30, transactionDate: '2026-12-24', category: 'FOOD', updatedAt: '2026-12-24T10:00:00Z' });
+    if (target.includes('/finance/expenses/divida-1')) return json({ id: 'divida-1', description: 'Mercado ficticio', amount: 30, transactionDate: '2026-12-24', category: 'FOOD', updatedAt: '2026-12-24T10:00:00Z' });
     if (target.includes('/finance/expenses')) return json([{ id: 'expense-1', description: 'Mercado ficticio', amount: 30, transactionDate: `${month}-24`, category: 'FOOD', updatedAt: '2026-12-24T10:00:00Z' }]);
     if (target.includes('/finance/budgets')) return json(budget);
     if (target.endsWith('/finance/goals')) return json([goal]);
@@ -337,6 +338,7 @@ describe('item 14 — B2: Finanças na sessão local (orçamento, metas, recorr�
   it('metas: criar, aportar e remover ficam desligados com aviso honesto; nada sai para a rede', async () => {
     const root = await renderScreen(<Finances />);
     expect(getAllText(root)).toContain(READ_ONLY_GOALS_TEXT);
+    expect(getAllText(root)).toContain(needsNetworkNotice('registrar o aporte na meta'));
     await tapDisabled(root, 'Criar meta');
     expect(noticeText(root)).toContain('Sem internet: criar a meta precisa da rede para isto.');
     await tapDisabled(root, 'Aportar na meta Reserva ficticia');
@@ -348,6 +350,7 @@ describe('item 14 — B2: Finanças na sessão local (orçamento, metas, recorr�
   it('recorrências: criar, pausar e remover ficam desligados com aviso honesto; nada sai para a rede', async () => {
     const root = await renderScreen(<Finances />);
     expect(getAllText(root)).toContain(READ_ONLY_RECURRING_TEXT);
+    expect(getAllText(root)).toContain(needsNetworkNotice('pausar ou ativar a recorrência'));
     await tapDisabled(root, 'Criar recorrência mensal');
     expect(noticeText(root)).toContain('Sem internet: criar a recorrência precisa da rede para isto.');
     await tapDisabled(root, 'Pausar a recorrência Internet ficticia');
@@ -415,9 +418,14 @@ describe('item 14 — B2: Dívidas, Amigos e Relatórios na sessão local', () =
     const root = await renderScreen(<Debts />);
     const text = getAllText(root);
     expect(text).toContain(READ_ONLY_DEBTS_ACTIONS_TEXT);
+    // O aviso honesto está na própria tela, na seção dos pagamentos que ficam desligados.
+    expect(text).toContain(needsNetworkNotice('confirmar o pagamento'));
     // Na sessão local, mesmo com o aparelho sem rede, a lista guardada aparece (vem da cache).
     expect(text).toContain('Jantar ficticio');
     expect(text).toContain('Pessoa Ficticia pagou');
+    // Nada de cartão «OfflineNotice» a dizer que a tela precisa de internet: os dados estão lá.
+    expect(text).not.toContain('Verificar conexão');
+    expect(text).not.toContain('Ver e atualizar suas dívidas precisa de internet');
     await tapDisabled(root, 'Confirmar pagamento de Pessoa Ficticia');
     expect(noticeText(root)).toContain('Sem internet: confirmar o pagamento precisa da rede para isto.');
     expect(noticeText(root)).not.toContain('Não foi possível atualizar o pagamento');
@@ -432,6 +440,8 @@ describe('item 14 — B2: Dívidas, Amigos e Relatórios na sessão local', () =
     const root = await renderScreen(<Friends />);
     const text = getAllText(root);
     expect(text).toContain(READ_ONLY_FRIENDS_TEXT);
+    expect(text).toContain(needsNetworkNotice('enviar o convite de amizade'));
+    expect(text).toContain(needsNetworkNotice('criar o grupo'));
     expect(text).toContain('Amigo Ficticio');
     expect(text).toContain('Viagem ficticia');
     await tapDisabled(root, 'Enviar convite');
@@ -445,6 +455,7 @@ describe('item 14 — B2: Dívidas, Amigos e Relatórios na sessão local', () =
     const root = await renderScreen(<Reports />);
     const text = getAllText(root);
     expect(text).toContain(READ_ONLY_REPORTS_TEXT);
+    expect(text).toContain(needsNetworkNotice('exportar o relatório em CSV'));
     expect(text).toContain('R$ 120,00');
     // O relatório guardado aparece marcado como desatualizado, com a hora em que foi sincronizado.
     expect(text).toContain('Desatualizado');
@@ -464,6 +475,7 @@ describe('item 14 — B2: telas de detalhe e ações fora da fila na sessão loc
     const root = await renderScreen(<DebtDetail />);
     const text = getAllText(root);
     expect(text).toContain(READ_ONLY_DEBT_DETAIL_TEXT);
+    expect(text).toContain(needsNetworkNotice('registrar o pagamento'));
     expect(text).toContain('Jantar ficticio');
     await tapDisabled(root, 'Registrar pagamento de Pessoa Ficticia');
     expect(noticeText(root)).toContain('Sem internet: registrar o pagamento precisa da rede para isto.');
@@ -507,6 +519,7 @@ describe('item 14 — B2: telas de detalhe e ações fora da fila na sessão loc
     const root = await renderScreen(<SettlementScreen />);
     const text = getAllText(root);
     expect(text).toContain(READ_ONLY_SETTLEMENT_TEXT);
+    expect(text).toContain(needsNetworkNotice('registrar a transferência'));
     expect(text).toContain('Pessoa Ficticia → Outra Pessoa');
     await tapDisabled(root, 'Registrar transferência para Outra Pessoa');
     expect(noticeText(root)).toContain('Sem internet: registrar a transferência precisa da rede para isto.');
@@ -529,11 +542,24 @@ describe('item 14 — B2: telas de detalhe e ações fora da fila na sessão loc
   it('editar lançamento: trocar o tipo fica desligado com aviso honesto; salvar o mesmo tipo continua pela fila', async () => {
     const root = await renderScreen(<TransactionEdit />);
     expect(getAllText(root)).toContain(READ_ONLY_CONVERSION_TEXT);
+    expect(getAllText(root)).toContain(needsNetworkNotice('trocar o tipo do lançamento'));
     const toIncome = pressables(root, 'Receita')[0]!;
     expect(toIncome.props.disabled).toBe(true);
     // O tipo atual (Despesa) continua selecionado e ativo; o botão de salvar não anuncia «desligado».
     expect(pressables(root, 'Despesa')[0]!.props.disabled).toBeFalsy();
     expect(pressables(root, 'Salvar alterações')[0]!.props.disabled).toBeFalsy();
+    expect(writes()).toEqual([]);
+    // A pessoa consegue, mesmo assim, forçar a troca do tipo (o ecrã impede; aqui chama-se o handler à força)
+    // e depois salvar: o guard do B2 tem de responder com o aviso honesto, sem tocar na rede e sem o cartão do modo offline.
+    await act(async () => {
+      toIncome.props.onPress?.();
+      await flush();
+    });
+    await press(root, 'Salvar alterações');
+    await flush();
+    expect(noticeText(root)).toContain('Sem internet: trocar o tipo do lançamento precisa da rede para isto.');
+    expect(getAllText(root)).not.toContain('Alterar o tipo do lançamento precisa de internet');
+    expect(getAllText(root)).not.toContain('Verificar conexão');
     expect(writes()).toEqual([]);
   });
 
