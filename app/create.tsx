@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { ActivityIndicator, Keyboard, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Redirect, router } from 'expo-router';
 
-import { useDiscreetNotice } from '@/components/DiscreetNotice';
 import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { Screen } from '@/components/Screen';
 import { DateField } from '@/components/DateField';
@@ -26,7 +25,6 @@ export default function Create() {
   const [date, setDate] = useState(todayBr);
   const [saving, setSaving] = useState(false);
   const [notice, showNotice, closeNotice] = useNoticeDialog();
-  const discreetNotice = useDiscreetNotice();
 
   async function save() {
     // Fecha o teclado ao salvar: o aviso de validação ou de erro aparece inteiro, sem teclado por cima.
@@ -47,14 +45,12 @@ export default function Create() {
       const payload = kind === 'Receita'
         ? { description: description.trim(), amount: parsedAmount, transactionDate }
         : { description: description.trim(), amount: parsedAmount, transactionDate, category };
-      const result = await offline.submitCreate(resource, payload);
-      if (result === 'queued') {
-        // O lançamento já está salvo na fila: avisa no design system, sem travar a tela, e segue para Finanças.
-        discreetNotice.show(
-          'Salvo no aparelho',
-          'Sem conexão com o servidor agora. O lançamento já aparece nas suas finanças e será enviado sozinho quando a conexão voltar.',
-        );
-      }
+      await offline.submitCreate(resource, payload);
+      // U6-3 (iii): quando o lançamento fica na fila, quem explica é o cartão de Pendências, que já
+      // nasce na tela seguinte com o motivo real (sem conexão, erro do servidor, espera de nova
+      // tentativa) e é persistente. A faixa «Salvo no aparelho» era desenhada na mesma faixa do
+      // cartão e tapava-o durante 6 s — e dizia «sem conexão» mesmo quando o servidor tinha
+      // respondido com erro. Fica só o cartão: um aviso verdadeiro em vez de dois, um deles por cima.
       router.replace('/finances');
     } catch (error) {
       const message = error instanceof OfflineSubmitError ? error.message : 'O lançamento não foi criado. Tente novamente.';

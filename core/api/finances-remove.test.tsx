@@ -11,7 +11,7 @@ import type { OfflineItem } from '@/core/offline/types';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-type OfflineSnapshot = { items: OfflineItem[]; online: boolean };
+type OfflineSnapshot = { items: OfflineItem[]; online: boolean; offline?: boolean };
 
 const testState = vi.hoisted(() => ({
   accessToken: 'token' as string | null,
@@ -19,7 +19,7 @@ const testState = vi.hoisted(() => ({
   alert: vi.fn(),
   push: vi.fn(),
   offline: {
-    snapshot: { items: [], online: true } as OfflineSnapshot,
+    snapshot: { items: [], online: true, offline: false } as OfflineSnapshot,
     listeners: new Set<() => void>(),
     removeEntry: vi.fn(),
     retry: vi.fn(),
@@ -83,6 +83,8 @@ vi.mock('@/core/offline/context', async () => {
       return React.useMemo(() => ({
         items: snapshot.items,
         online: snapshot.online,
+        // Como o contexto real: `offline` só é verdadeiro depois de uma verificação falhada.
+        offline: snapshot.offline === true,
         hasPending: snapshot.items.some(item => item.status === 'pending' || item.status === 'sending'),
         submitCreate: async () => 'sent',
         submitUpdate: async () => ({ status: 'sent' }),
@@ -337,12 +339,12 @@ async function press(root: Root, text: string, index = 0) {
   });
 }
 
-/** Trecho da lista "Lançamentos do mês": entre o título e o cartão de Pendências (ou a seção seguinte). */
+/** Trecho da lista "Lançamentos do mês": do título até à seção seguinte (o cartão de Pendências vem antes). */
 function listText(root: Root): string {
-  const text = getAllText(root);
-  const afterTitle = text.split('Lançamentos do mês')[1]!;
-  const cut = afterTitle.search(/ \| (Pendências \(|Orçamento mensal)/);
-  return cut < 0 ? afterTitle : afterTitle.slice(0, cut);
+  const text = getAllText(root).split('Lançamentos do mês')[1];
+  if (text === undefined) return '';
+  const cut = text.search(/ \| Orçamento mensal/);
+  return cut < 0 ? text : text.slice(0, cut);
 }
 
 /** Texto visível da lista de lançamentos (o cartão de Pendências fica fora). */
@@ -441,7 +443,7 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
@@ -493,6 +495,9 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     // Enquanto está na fila: a linha não volta e o total já está só com o que ficou.
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
+    // UX-006: envio online a correr bem não mostra o cartão; ele só aparece passado o limite.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     expect(getAllText(root)).toContain('Pendências (1)');
     expect(getAllText(root)).toContain('Remover: Mercado ficticio');
     expect(getAllText(root)).toContain('aguardando sincronizar');
@@ -505,6 +510,9 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       deleteDeferred!.resolve('done');
       await flushMicrotasks();
     });
+    // Apareceu só por demora: cumpre a permanência mínima e só depois some de uma vez.
+    expect(getAllText(root)).toContain('Pendências (1)');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); await flushMicrotasks(); });
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).not.toContain('Pendências');
     expect(getAllText(root)).toContain('Onibus ficticio');
@@ -737,6 +745,9 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     expect(textOfListWithout(root)).not.toContain('Cafe ficticio');
     expect(textOfListWithout(root)).toContain('Onibus ficticio');
     expect(testState.offline.removeEntry).toHaveBeenCalledTimes(2);
+    // UX-006: envio online a correr bem, cartão oculto até ao limite declarado.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     expect(getAllText(root)).toContain('Pendências (2)');
 
     await act(async () => {
@@ -1012,8 +1023,10 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
       expect(textOfListWithout(root)).not.toContain('Cafe ficticio');
       expect(textOfListWithout(root)).toContain('Onibus ficticio');
-      // Cada item tem o seu pedido e as pendências mostram os dois.
+      // Cada item tem o seu pedido e as pendências mostram os dois (passado o limite do envio, UX-006).
       expect(testState.offline.removeEntry).toHaveBeenCalledTimes(2);
+      expect(getAllText(root)).not.toContain('Pendências');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       expect(getAllText(root)).toContain('Pendências (2)');
 
       await act(async () => {
@@ -1318,21 +1331,28 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     });
   });
 
-    it('renders Pendencias only after the list card, so with 0, 1 or N pendencias nothing is inserted above or inside the month list; all info and actions stay', async () => {
-      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O que está acima
-      // do cartão de Pendências (topo, hero, Importar PDF, título e cartão de "Lançamentos do mês")
-      // tem de ser o MESMO conjunto de blocos, na mesma ordem, com 0, 1 e N pendências: o cartão de
-      // Pendências é irmão DEPOIS do cartão da lista, nunca antes nem dentro dele. É isso que mantém
-      // as linhas do mês nas mesmas coordenadas Y (a medida em pixels no aparelho é do roteiro R7).
+    it('renders Pendencias right after the hero, before the month list, so the size of the list never pushes the card off screen; all info and actions stay', async () => {
+      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O cartão de
+      // Pendências fica entre o "Importar PDF" e o título "Lançamentos do mês": assim o tamanho da
+      // lista do mês nunca o empurra para fora do ecrã (defeito (ii) da U6-3, medido no M30 com 3
+      // linhas: cabeçalho a y=1843, fora do fundo). Com 0 pendências nada muda; com 1 ou N é o
+      // mesmo bloco, no mesmo lugar, e as linhas do mês continuam nas mesmas coordenadas.
       const kids = (root: Root): TestInstance[] => root.container
         .queryAll(instance => instance.type === 'Screen', { includeSelf: true })[0]!
         .children.filter((child): child is TestInstance => typeof child !== 'string');
       const texts = (root: Root): string[] => getAllText(root).split(' | ');
-      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem: topo, hero, Importar PDF, título, linhas. */
+      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem, sem o cartão de Pendências. */
       const aboveAndList = (root: Root): string[] => {
         const out: string[] = [];
+        let insideCard = false;
         for (const part of texts(root)) {
-          if (part.startsWith('Pendências (') || part.includes('Orçamento mensal')) break;
+          if (part.includes('Orçamento mensal')) break;
+          if (part.startsWith('Pendências (')) { insideCard = true; continue; }
+          if (insideCard) {
+            // O cartão termina quando chega o título da lista (o único bloco que vem depois dele).
+            if (part === 'Lançamentos do mês') insideCard = false;
+            else continue;
+          }
           out.push(part);
         }
         return out;
@@ -1372,7 +1392,7 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       const baseline = aboveAndList(root);
       // 0 pendências: topo + hero + Importar PDF + título + as duas linhas do mês, nesta ordem.
       expect(baseline).toEqual([
-        'Finance', 'Control', 'Planejamento', 'Orçamento, metas e futuro financeiro em um só lugar.',
+        'Finance', 'Control', 'Finanças', 'Lançamentos, orçamento, metas e projeções.',
         'Despesas registradas no mês', 'R$ 133,45', '‹', formatMonth(localMonth()), '›', 'Importar PDF',
         'Lançamentos do mês',
         'Mercado ficticio', '24/12/2026 · Alimentação', '− R$ 123,45', 'Editar', 'Remover',
@@ -1393,14 +1413,21 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
         setOffline({ items: [nextMonthCreate] });
         await flushMicrotasks();
       });
+      // UX-006: envio online a correr bem, cartão oculto até ao limite declarado.
+      expect(getAllText(root)).not.toContain('Pendências');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       const one = stack(root);
-      // O único bloco novo no empilhamento é o cartão de Pendências, um irmão depois do cartão da
-      // lista: hero e lista continuam nos mesmos índices e os blocos até a lista são idênticos.
+      // O único bloco novo no empilhamento é o cartão de Pendências, entre o "Importar PDF" e o
+      // título da lista: o hero não se move e nada entra dentro do cartão da lista.
       expect(one.hero).toBe(without.hero);
-      expect(one.list).toBe(without.list);
-      expect(one.before).toEqual(without.before);
-      expect(one.pending).toBe(without.list + 1);
-      expect(one.pendingText).toBe(without.list + 1);
+      // O cartão entra entre o Importar PDF e o título da lista: a lista desce um lugar no
+      // empilhamento, e é isso que impede o bloco de ser empurrado para fora do ecrã.
+      expect(one.list).toBe(without.list + 1);
+      // O cartão entra logo a seguir ao "Importar PDF" (sem lista vazia, índice 5) e a lista desce
+      // um lugar: é o mesmo bloco com 1 e com N pendências, e nunca abaixo do cartão da lista.
+      expect(one.pending).toBe(without.list - 1);
+      expect(one.before[one.pending]).toContain('Pendências (1)');
+      expect(one.pendingText).toBe(without.list - 1);
       expect(one.size).toBe(without.size + 1);
       expect(aboveAndList(root)).toEqual(baseline);
       // A linha do mês é renderizada exatamente igual à de 0 pendências: o cartão de Pendências não
@@ -1408,8 +1435,8 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       expect(monthRows(root)).toEqual(rowsWithout);
       let text = getAllText(root);
       expect(text).toContain('Pendências (1)');
-      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Onibus ficticio'));
-      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
+      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Importar PDF'));
+      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
 
       // N pendências (3): uma criação de outro mês, uma remoção que falhou e uma em conflito.
       // Nenhuma tira linha do mês. Os três estados (aguardando, não sincronizou, conflito) e as
@@ -1424,17 +1451,16 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
         conflict: { itemId: 'delete:3', local: { description: 'Conflito ficticio', amount: 70, transactionDate: '2026-11-19' }, server: { description: 'Conflito do servidor', amount: 80, transactionDate: '2026-11-18', category: 'OTHER' }, serverUpdatedAt: '2026-12-24T13:00:00Z' },
       });
       await act(async () => {
-        setOffline({ items: [nextMonthCreate, remoteFailed, remoteConflict], online: false });
+        setOffline({ items: [nextMonthCreate, remoteFailed, remoteConflict], online: false, offline: true });
         await flushMicrotasks();
       });
       const many = stack(root);
       expect(many.hero).toBe(without.hero);
-      expect(many.list).toBe(without.list);
-      expect(many.before).toEqual(without.before);
-      expect(many.pending).toBe(without.list + 1);
-      expect(many.pendingText).toBe(without.list + 1);
-      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar: não cresce o que está
-      // acima da lista. Os outros filhos a mais ficam todos no fim da tela, depois do orçamento:
+      expect(many.list).toBe(without.list + 1);
+      expect(many.pending).toBe(without.list - 1);
+      expect(many.pendingText).toBe(without.list - 1);
+      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar. Os outros filhos a mais
+      // ficam todos no fim da tela, depois do orçamento:
       // o diálogo de conflito (abre sozinho quando a remoção em conflito chega) e o aviso único
       // do design system para a remoção que falhou (nomeia o lançamento). Nenhum deles entra na
       // lista nem acima dela: são Modais sobrepostos, fora do empilhamento do mês.
@@ -1587,7 +1613,7 @@ describe('finances list with the offline queue', () => {
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
@@ -1636,6 +1662,9 @@ describe('finances list with the offline queue', () => {
     // Saída imediata da lista e do total; o item vive só nas Pendências (abaixo da lista).
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
+    // UX-006: envio online a correr bem não mostra o cartão; passado o limite declarado, mostra.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     let text = getAllText(root);
     expect(text).toContain('Pendências (1)');
     expect(text).toContain('Remover: Mercado ficticio');
@@ -1644,8 +1673,8 @@ describe('finances list with the offline queue', () => {
     expect(text).not.toContain(money(133.45));
     expect(text).not.toContain('Removido');
     expect(text).not.toContain('Removendo…');
-    // Pendências fica depois da lista de lançamentos (não empurra as linhas do mês).
-    expect(text.indexOf('Lançamentos do mês')).toBeLessThan(text.indexOf('Pendências (1)'));
+    // Pendências fica antes da lista de lançamentos: com a lista longa não sai do ecrã.
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
     expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
     // Nenhum botão travado: o vizinho continua visual e semanticamente normal e é removível.
     const neighbor = pressables(root, 'Remover Onibus ficticio')[0]!;
@@ -1671,6 +1700,8 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [] });
       await flushMicrotasks();
     });
+    // Apareceu só por demora: cumpre a permanência mínima antes de sumir (o relógio continua).
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); await flushMicrotasks(); });
     text = getAllText(root);
     expect(text).not.toContain('Pendências');
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
@@ -1687,6 +1718,9 @@ describe('finances list with the offline queue', () => {
   it('shows a removal in flight only in Pendencias (enviando) and never as an active row of the list or of the total', async () => {
     setOffline({ items: [pendingDelete({ status: 'sending' })] });
     const root = await renderScreen();
+    // UX-006: online e a correr bem, o cartão fica oculto até ao limite declarado.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
     expect(text).toContain('Pendências (1)');
     expect(text).toContain('enviando');
@@ -1728,6 +1762,9 @@ describe('finances list with the offline queue', () => {
       await flushMicrotasks();
     });
     expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
+    // UX-006: o item entrou na fila agora e está a correr bem; o cartão só aparece passado o limite.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
     expect(text).toContain('Pendências (1)');
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
@@ -1743,10 +1780,10 @@ describe('finances list with the offline queue', () => {
     const root = await renderScreen();
     await tap(root, 'Remover Mercado ficticio');
     await act(async () => { await flushMicrotasks(); });
-    // Ainda na fila: a linha já saiu da lista e do total; o item vive só em Pendências.
+    // Ainda na fila: a linha já saiu da lista e do total. UX-006: com o envio a correr bem o cartão
+    // fica oculto até ao limite; a falha que chega a seguir mostra-o na hora (abaixo).
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Pendências (1)');
-    expect(getAllText(root)).toContain('aguardando sincronizar');
+    expect(getAllText(root)).not.toContain('Pendências');
     expect(getAllText(root)).toContain(money(10));
     expect(getAllText(root)).not.toContain(money(133.45));
 
@@ -1756,6 +1793,7 @@ describe('finances list with the offline queue', () => {
     });
 
     let text = getAllText(root);
+    expect(text).toContain('Pendências (1)');
     expect(text).toContain('Mercado ficticio');
     expect(text).toContain('não sincronizou');
     expect(text).toContain('Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
@@ -1827,7 +1865,7 @@ describe('finances list with the offline queue', () => {
   });
 
   it('keeps every Remover looking normal while a removal waits in the queue, and the queued delete lives only in Pendencias', async () => {
-    setOffline({ items: [pendingDelete({ status: 'pending' }), localCreate()], online: false });
+    setOffline({ items: [pendingDelete({ status: 'pending' }), localCreate()], online: false, offline: true });
     const root = await renderScreen();
     const buttons = [...pressables(root, 'Remover Onibus ficticio'), ...pressables(root, 'Remover Padaria ficticia')];
     expect(buttons).toHaveLength(2);
@@ -1844,6 +1882,9 @@ describe('finances list with the offline queue', () => {
   it('shows a pending local create in the list, with its badge, included in the month total', async () => {
     setOffline({ items: [localCreate()] });
     const root = await renderScreen();
+    // UX-006: online e a correr bem, o cartão só aparece passado o limite declarado.
+    expect(getAllText(root)).not.toContain('Pendências');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
 
     expect(text).toContain('Padaria ficticia');
@@ -1892,6 +1933,8 @@ describe('finances list with the offline queue', () => {
   it('shows a local create of another month only in Pendencias, not in the current list or total', async () => {
     setOffline({
       items: [localCreate({ id: 'local:2', payload: { description: 'Viagem ficticia', amount: 300, transactionDate: `${shiftMonth(localMonth(), 1)}-10`, category: 'LEISURE' } })],
+      online: false,
+      offline: true,
     });
     const root = await renderScreen();
     const text = getAllText(root);
@@ -1920,14 +1963,19 @@ describe('finances list with the offline queue', () => {
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
-  it('does not alert about loading entries when the device is offline', async () => {
-    testState.offline.snapshot = { items: [], online: false };
+  it('does not alert about loading entries when the device is offline, and says the load failed instead of showing a false empty month', async () => {
+    testState.offline.snapshot = { items: [], online: false, offline: true };
     fetchMock.mockImplementation(async () => { throw new TypeError('Network request failed'); });
     const root = await renderScreen();
     await act(async () => { await flushMicrotasks(); });
 
     expect(testState.alert).not.toHaveBeenCalled();
-    expect(getAllText(root)).toContain('Nenhum lançamento neste mês.');
+    // UX-002: a primeira leitura falhou, então a tela ainda não sabe o que há no mês. Diz que não
+    // conseguiu carregar (com tentar de novo) em vez de "Nenhum lançamento" e R$ 0,00 mentirosos.
+    expect(getAllText(root)).not.toContain('Nenhum lançamento neste mês.');
+    expect(getAllText(root)).toContain('Não foi possível carregar os lançamentos');
+    expect(getAllText(root)).toContain('Despesas registradas no mês | —');
+    expect(listText(root)).not.toContain('Nenhum lançamento neste mês.');
   });
 
   it('alerts about loading entries when online and the server fails', async () => {
@@ -2106,6 +2154,9 @@ describe('finances list with the offline queue', () => {
       };
       setOffline({ items: [pendingEdit] });
       const root = await renderScreen();
+      // UX-006: online e a correr bem, o cartão só aparece passado o limite declarado.
+      expect(getAllText(root)).not.toContain('Pendências');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       const text = getAllText(root);
       const listSection = listText(root);
 
@@ -2171,7 +2222,7 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     testState.refresh.mockReset();
     testState.alert.mockReset();
     testState.push.mockReset();
-    testState.offline.snapshot = { items: [], online: true };
+    testState.offline.snapshot = { items: [], online: true, offline: false };
     testState.offline.listeners.clear();
     testState.offline.removeEntry.mockReset();
     testState.offline.retry.mockReset();
