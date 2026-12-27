@@ -9,7 +9,7 @@ import { clearOpenOfflineOption, readOpenOfflineOption, writeOpenOfflineOption, 
 import { createReadCache, emptyReadSnapshot, type ReadCache, type ReadCacheSnapshot } from '@/core/offline/read-cache';
 import { setReadGateway, type ReadGateway } from '@/core/offline/read-gateway';
 import { createReportCache, type ReportCache } from '@/core/offline/report-cache';
-import { warmLocalData } from '@/core/offline/warm-local-data';
+import { hasHomeEntryRead, warmLocalData } from '@/core/offline/warm-local-data';
 import { mobileLogin, mobileLogout, mobileRefresh } from './mobile-auth-api';
 import { clearRefreshToken, getInstallationId, getRefreshToken, replaceRefreshToken } from './secure-session';
 import { applySessionResponse, clearSession, createInitialSessionState } from './session-state';
@@ -249,7 +249,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
     // B1: opção ligada sem nenhum dado guardado (ex.: o app foi fechado no meio da gravação ao
     // ligar) não abre uma sessão local vazia com «Desatualizado» sem hora: pede login como hoje e
     // tira o registo, para a próxima vez com internet ligar de novo já com dados.
-    if (!stored.savedAt || Object.keys(stored.entries).length === 0) {
+    // Parecer da QA Release (head 0c1c2f9b): o mesmo vale para um retrato guardado SEM o resumo
+    // do Início (cópia parcial de uma versão anterior): a opção só abre com a leitura de entrada.
+    if (!stored.savedAt || Object.keys(stored.entries).length === 0 || !hasHomeEntryRead(stored.entries)) {
       accountRef.current = option.userId;
       await forgetLocalData();
       return false;
@@ -359,6 +361,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
    * agora as leituras canônicas das abas e grava o retrato em disco antes de resolver. Se nada
    * puder ser guardado (sem servidor neste instante), a opção volta a desligada e devolve
    * `false`, para o ecrã dizer a verdade em vez de ligar uma opção que abriria o app vazio.
+   * A aceitação exige a leitura de entrada (o resumo do Início, `HOME_ENTRY_READ_PATH`): com o
+   * resumo em falta a opção não liga, mesmo que as outras leituras tenham entrado.
    */
   const setOpenOffline = useCallback(async (enabled: boolean): Promise<boolean> => {
     const user = session.user;
@@ -384,7 +388,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
       // C3: se a renovação que a leitura forçou descobriu que o servidor recusou a sessão, o
       // refresh já limpou tudo (e a geração já fez a escrita pendente desistir); nada para ligar.
       if (isSessionRejected(lastSessionErrorRef.current) || !(await getRefreshToken())) return false;
-      if (saved === 0 || !savedAt) {
+      // Parecer da QA Release (head 0c1c2f9b) — cópia parcial não basta: a aceitação exige a
+      // leitura de entrada (o resumo do Início). As outras onze podem falhar sem impedir ligar;
+      // os três estados ficam fixados por teste: só o resumo (1/12) liga; 11/12 sem o resumo não
+      // liga; 12/12 liga.
+      const hasHomeSummary = hasHomeEntryRead(snapshotRef.current.entries);
+      if (saved === 0 || !savedAt || !hasHomeSummary) {
         await forgetLocalData();
         return false;
       }

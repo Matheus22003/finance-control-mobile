@@ -141,6 +141,7 @@ import TransactionEdit, { READ_ONLY_CONVERSION_TEXT } from '@/app/transaction-ed
 import Home from '@/app/(tabs)/index';
 import { IntelligentAnalysis } from '@/components/IntelligentAnalysis';
 import { needsNetworkNotice } from '@/core/offline/local-data-context';
+import { setReadGateway } from '@/core/offline/read-gateway';
 import { SafeAreaProvider, TEST_FRAME, ZERO_INSETS } from '@/core/ui/safe-area-test-double';
 
 
@@ -306,6 +307,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setReadGateway(null);
   for (const root of roots.splice(0)) {
     await act(async () => {
       root.unmount();
@@ -579,5 +581,53 @@ describe('item 14 — B2: telas de detalhe e ações fora da fila na sessão loc
     expect(testState.sendPush).not.toHaveBeenCalled();
     expect(noticeText(root)).toContain('Sem internet: enviar a notificação de teste precisa da rede para isto.');
     expect(writes()).toEqual([]);
+  });
+
+  it('honestidade do Início (parecer QA, head 0c1c2f9b): na sessão local, sem o resumo guardado, o Início diz «não está guardado neste aparelho» e NÃO culpa o servidor', async () => {
+    // Porta da cache de verdade, em sessão local, sem o resumo do Início: o GET do dashboard sai
+    // com OfflineReadError, como aconteceria se o retrato guardado não tivesse esta leitura.
+    setReadGateway({ localOnly: true, has: () => false, read: () => undefined, record: () => undefined });
+    const root = await renderScreen(<Home />);
+    const text = getAllText(root);
+    expect(text).toContain('Sem internet: o resumo não está guardado neste aparelho. Conecte-se para atualizar.');
+    // A mensagem genérica, que culpa o servidor por um erro que o app nunca tentou, não aparece.
+    expect(text).not.toContain('Não foi possível carregar o dashboard');
+    expect(text).not.toContain('R$ 120,00');
+    // Nada foi pedido à rede: o portal recusou a leitura antes de sair qualquer pedido.
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/v1/dashboard'))).toEqual([]);
+  });
+
+  it('estado 11/12 no ecrã: retrato só com o resumo do Início → o Início abre com o saldo e Finanças, sem as leituras do mês, diz a verdade sem culpar o servidor', async () => {
+    // Retrato real da conta: só o resumo do Início entrou (as outras onze leituras falharam ao ligar).
+    // A aceitação exige esta chave (o Início nunca abre vazio); as abas que dependem das leituras em
+    // falta dizem «não está guardado neste aparelho» em vez de culpá-lo.
+    const onlyDashboard = { localOnly: true, has: (path: string) => path === '/api/v1/dashboard', read: () => ({ balance: 120, totalIncome: 200, totalExpenses: 80 }), record: () => undefined };
+    setReadGateway(onlyDashboard);
+    const home = await renderScreen(<Home />);
+    const homeText = getAllText(home);
+    expect(homeText).toContain('R$ 120,00');
+    expect(homeText).not.toContain('não está guardado neste aparelho');
+    expect(homeText).not.toContain('Não foi possível carregar o dashboard');
+    const finances = await renderScreen(<Finances />);
+    const financesText = getAllText(finances);
+    expect(financesText).toContain('não estão guardados neste aparelho. Conecte-se para ver outro mês.');
+    expect(financesText).toContain('não está guardado neste aparelho.');
+    expect(financesText).not.toContain('Não foi possível carregar os lançamentos');
+    expect(financesText).not.toContain('Não foi possível atualizar o orçamento');
+  });
+
+  it('honestidade de Relatórios (parecer QA, head 0c1c2f9b): na sessão local, com o período sem relatório guardado, diz «não está guardado neste aparelho» e NÃO culpa o servidor', async () => {
+    // O aparelho acha que tem rede (offline=false), mas a sessão é local e a cache não tem o relatório.
+    testState.offline = false;
+    testState.online = true;
+    setReadGateway({ localOnly: true, has: () => false, read: () => undefined, record: () => undefined });
+    const root = await renderScreen(<Reports />);
+    const text = getAllText(root);
+    expect(text).toContain('Não foi possível carregar o relatório');
+    expect(text).toContain('Sem internet: este relatório não está guardado neste aparelho. Conecte-se e tente novamente.');
+    // A mensagem genérica (que culpa a conexão por um pedido que o app nunca tentou) não aparece.
+    expect(text).not.toContain('Verifique sua conexão e tente novamente.');
+    expect(text).toContain(READ_ONLY_REPORTS_PERIOD_TEXT);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/reports/overview'))).toEqual([]);
   });
 });

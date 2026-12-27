@@ -23,7 +23,9 @@ const mem = vi.hoisted(() => ({
   directories: new Set<string>(),
   installationId: 'inst-1',
   sessions: new Map<string, Record<string, unknown>>(),
-  http: { calls: [] as string[], status: 200 },
+  // `fail` (opcional) manda o servidor dublado recusar com 503 só os caminhos que devolver true:
+  // é assim que os testes fazem falhar UMA leitura do aquecimento (estados 1/12, 11/12 e 12/12).
+  http: { calls: [] as string[], status: 200, fail: null as ((path: string) => boolean) | null },
   // Porteira opcional da escrita em ficheiro: mantém a gravação em curso até ser aberta (B1c).
   writeGate: null as Promise<void> | null,
 }));
@@ -168,6 +170,7 @@ function seedRead(userId: string, path: string, body: unknown, savedAt = '2026-1
 const defaultFetch = vi.fn(async (url: unknown) => {
   const path = String(url).replace(/^https?:\/\/[^/]+/, '');
   mem.http.calls.push(path);
+  if (mem.http.fail?.(path)) return Response.json({ title: 'erro' }, { status: 503 });
   if (mem.http.status !== 200) return Response.json({ title: 'erro' }, { status: mem.http.status });
   if (path === '/api/v1/dashboard') return Response.json({ balance: 120, totalIncome: 200, totalExpenses: 80 });
   if (path.startsWith('/api/v1/finance/incomes')) return Response.json([]);
@@ -191,6 +194,7 @@ beforeEach(() => {
   mem.directories.clear();
   mem.http.calls.length = 0;
   mem.http.status = 200;
+  mem.http.fail = null;
   defaultFetch.mockClear();
   vi.stubGlobal('fetch', defaultFetch);
   authServer.mobileLogin.mockReset();
@@ -907,6 +911,120 @@ describe('item 14 — B1: a promessa de ligar só vale com os dados em disco; e 
     expect(localData!.stale).toBe(false);
     // O registo desligado não serve para abrir nada (e não foi tocado).
     expect(storedOption()?.enabled).toBe(false);
+    await close(root);
+  });
+});
+
+describe('item 14 — B1 (parecer da QA Release, head 0c1c2f9b): a cópia parcial não basta; a aceitação exige o resumo do Início', () => {
+  it('B1 11/12: uma leitura falha (a do Início, /api/v1/dashboard) → as outras onze entram, mas a opção NÃO liga, nada fica guardado e devolve false', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    mem.http.fail = path => path === '/api/v1/dashboard';
+    let enabled: boolean | undefined = true;
+    await act(async () => {
+      enabled = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(enabled).toBe(false);
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(snapshot!.lastSyncedAt).toBeNull();
+    expect(storedOption()).toBeNull();
+    // As onze leituras restantes foram mesmo feitas e chegaram (503 só no resumo)…
+    expect(mem.http.calls).toContain('/api/v1/finance/goals');
+    expect(mem.http.calls).toContain('/api/v1/debts');
+    expect(mem.http.calls).toContain('/api/v1/friends');
+    expect(mem.http.calls).toContain('/api/v1/dashboard');
+    // …e mesmo assim nada fica guardado: a cópia sem o resumo não abre uma opção que deixaria o Início vazio.
+    expect(mem.files.has('/documentos/offline-read/cache-user-a.json')).toBe(false);
+    expect(await createReadCache().load('user-a')).toBeNull();
+    // O refresh token (já renovado pela sessão, por isso rodado) continua guardado; o registo da opção é que sai (não ligou).
+    expect(mem.secure.get(REFRESH_KEY)).toBeTruthy();
+    expect(mem.secure.get(REFRESH_KEY)).not.toBe('refresh-user-a-0');
+    await close(first);
+    // Reabrir sem rede depois disto: fica o login (a opção não ficou ligada).
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Network request failed'); }));
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const reopened = await mount();
+    expect(snapshot!.isLocalOnly).toBe(false);
+    expect(snapshot!.accessToken).toBeNull();
+    await close(reopened);
+  });
+
+  it('B1 12/12: todas as leituras entram (incluindo o resumo) → a opção liga e o retrato tem o Início', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    let enabled: boolean | undefined = false;
+    await act(async () => {
+      enabled = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(enabled).toBe(true);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    const stored = await createReadCache().load('user-a');
+    expect(stored?.entries['/api/v1/dashboard']?.body).toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+    // As doze leituras canónicas: resumo, lançamentos (receitas e despesas), orçamento, metas, recorrências,
+    // projeção, relatório, resumo e lista de dívidas, pagamentos pendentes, amigos e grupos.
+    const paths = Object.keys(stored!.entries);
+    for (const path of ['/api/v1/dashboard', '/api/v1/finance/goals', '/api/v1/finance/recurring-transactions', '/api/v1/finance/projections/cash-flow', '/api/v1/debts/summary', '/api/v1/debts', '/api/v1/debts/payments/pending-confirmation', '/api/v1/friends', '/api/v1/groups']) {
+      expect(paths, path).toContain(path);
+    }
+    expect(paths.some(path => path.startsWith('/api/v1/finance/incomes?'))).toBe(true);
+    expect(paths.some(path => path.startsWith('/api/v1/finance/expenses?'))).toBe(true);
+    expect(paths.some(path => path.startsWith('/api/v1/finance/budgets?month='))).toBe(true);
+    expect(paths.some(path => path.startsWith('/api/v1/reports/overview?'))).toBe(true);
+    await close(first);
+  });
+
+  it('B1 1/12: só o resumo do Início entra (as outras onze falham) → a opção liga, reabre sem rede e o Início mostra o saldo; a aba sem dados diz a verdade', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    mem.http.fail = path => path !== '/api/v1/dashboard';
+    let enabled: boolean | undefined = false;
+    await act(async () => {
+      enabled = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(enabled).toBe(true);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    const syncedAt = snapshot!.lastSyncedAt;
+    expect(syncedAt).not.toBeNull();
+    const stored = await createReadCache().load('user-a');
+    expect(Object.keys(stored!.entries)).toEqual(['/api/v1/dashboard']);
+    await close(first);
+
+    // Reabre sem rede: a leitura de entrada está lá e o selo tem hora.
+    mem.http.fail = null;
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Network request failed'); }));
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const reopened = await mount();
+    expect(snapshot!.isLocalOnly).toBe(true);
+    expect(localData!.stale).toBe(true);
+    expect(localData!.lastSyncedAt).toBe(syncedAt);
+    const { request, OfflineReadError } = await import('@/core/api/request');
+    await expect(request('/api/v1/dashboard', {}, snapshot!.accessToken!)).resolves.toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+    // A leitura que não entrou falha com OfflineReadError (não é 401, não renova, não culpa o servidor):
+    // o ecrã que depende dela mostra a mensagem honesta «não está guardado neste aparelho».
+    await expect(request('/api/v1/finance/goals', {}, snapshot!.accessToken!)).rejects.toBeInstanceOf(OfflineReadError);
+    expect(fetch).not.toHaveBeenCalled();
+    await close(reopened);
+  });
+
+  it('B1: um retrato guardado sem o resumo do Início (cópia parcial antiga) não abre sessão local; pede login e o registo sai', async () => {
+    mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/finance/goals', []);
+    seedRead('user-a', '/api/v1/friends', []);
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const root = await mount();
+    expect(snapshot!.isLocalOnly).toBe(false);
+    expect(snapshot!.accessToken).toBeNull();
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(localData!.stale).toBe(false);
+    expect(storedOption()).toBeNull();
+    expect(mem.secure.get(REFRESH_KEY)).toBe('refresh-user-a-0');
     await close(root);
   });
 });

@@ -11,6 +11,19 @@ import { localMonth, shiftMonth } from '@/core/finance/month';
  */
 export const REPORT_WINDOW_MONTHS = 6;
 
+/**
+ * Parecer da QA Release (head 0c1c2f9b) — a cópia parcial não basta. O ecrã de entrada (Início)
+ * pede esta leitura ao abrir: sem o resumo guardado a opção abriria o app sem nada para mostrar
+ * na primeira tela. É esta a chave que a aceitação de `setOpenOffline(true)` exige; as outras
+ * leituras são bónus (uma pode falhar sem impedir ligar, e a aba que depende dela diz a verdade).
+ */
+export const HOME_ENTRY_READ_PATH = '/api/v1/dashboard';
+
+/** A leitura de entrada (o resumo do Início) está no retrato guardado? */
+export function hasHomeEntryRead(entries: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(entries, HOME_ENTRY_READ_PATH);
+}
+
 type AuthorizedRunner = <T>(operation: (accessToken: string) => Promise<T>) => Promise<T>;
 
 export async function warmLocalData(run: AuthorizedRunner): Promise<number> {
