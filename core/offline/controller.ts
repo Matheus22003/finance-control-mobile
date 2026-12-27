@@ -1,4 +1,4 @@
-import { ApiError } from '@/core/api/request';
+import { ApiError, OfflineReadError } from '@/core/api/request';
 
 import * as Q from './queue';
 import {
@@ -120,6 +120,9 @@ class AbandonedError extends Error {
 }
 
 function describeFailure(error: unknown, op: OfflineItem['op']): Failure {
+  // Item 14: sessão aberta sem rede com a opção ligada. O item não foi tentado no servidor: fica
+  // pendente, sem contar falha, e a rodada para até a sessão ser renovada com a internet de volta.
+  if (error instanceof OfflineReadError) return { kind: 'auth', message: 'Sem conexão com o servidor.' };
   if (!(error instanceof ApiError)) {
     // DELETE sem resposta: ambíguo, não dá para afirmar que falhou nem que o item continua na lista.
     if (op === 'delete') return { kind: 'retryable', message: UNCONFIRMED_DELETE_MESSAGE };

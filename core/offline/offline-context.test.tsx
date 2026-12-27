@@ -8,6 +8,7 @@ const testState = vi.hoisted(() => ({
   user: { id: 'user-a', displayName: 'Pessoa Ficticia', email: 'ficticia@example.invalid' } as { id: string; displayName: string; email: string } | null,
   accessToken: 'token-a' as string | null,
   isRestoring: false,
+  isLocalOnly: false,
   appStateListeners: new Set<(next: AppStateStatus) => void>(),
   networkListeners: new Set<(event: { isConnected?: boolean; isInternetReachable?: boolean }) => void>(),
   notifyRefreshHint: vi.fn(),
@@ -41,7 +42,12 @@ vi.mock('@/core/auth/auth-context', () => ({
     user: testState.user,
     accessToken: testState.accessToken,
     isRestoring: testState.isRestoring,
-    authorizedRequest: async <T,>(operation: (token: string) => Promise<T>) => operation(testState.accessToken ?? 'sem-token'),
+    isLocalOnly: testState.isLocalOnly,
+    authorizedRequest: async <T,>(operation: (token: string) => Promise<T>) => {
+      // Item 14: na sessão local (aberta sem internet) as escritas não saem para a rede.
+      if (testState.isLocalOnly) throw new OfflineReadError('/api/v1/finance/expenses');
+      return operation(testState.accessToken ?? 'sem-token');
+    },
     signOut: vi.fn(),
   }),
 }));
@@ -54,7 +60,7 @@ import { useOffline, type OfflineContextValue } from './context';
 import { createMemoryStorage, type OfflineApi } from './controller';
 import { OfflineProvider } from './offline-context';
 import type { OfflineQueue } from './types';
-import { ApiError } from '@/core/api/request';
+import { ApiError, OfflineReadError } from '@/core/api/request';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -117,6 +123,7 @@ describe('OfflineProvider', () => {
     testState.user = { id: 'user-a', displayName: 'Pessoa Ficticia', email: 'ficticia@example.invalid' };
     testState.accessToken = 'token-a';
     testState.isRestoring = false;
+    testState.isLocalOnly = false;
     testState.appStateListeners.clear();
     testState.networkListeners.clear();
     testState.notifyRefreshHint.mockReset();
@@ -657,5 +664,33 @@ describe('OfflineProvider', () => {
     roots.push(root);
     expect(textOf(root)).toContain('items:none|online:true|pending:false');
     await expect(latest!.submitCreate('expense', expensePayload)).rejects.toThrow();
+  });
+
+  it('item 14 (C4): na sessão local a fila fica pendente sem contar falha e drena sozinha quando a sessão vira de verdade', async () => {
+    const storage = createMemoryStorage({ 'user-a': queuedExpense });
+    testState.isLocalOnly = true;
+    const bundle = makeApi();
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    await act(async () => {
+      root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => true}><Probe /></OfflineProvider>);
+      await flush();
+    });
+    roots.push(root);
+
+    // Ainda sem internet de verdade: nada foi enviado, o item continua na fila, sem falha contada.
+    expect(bundle.calls).toEqual([]);
+    expect(latest!.items).toHaveLength(1);
+    expect(latest!.items[0]).toMatchObject({ op: 'create', status: 'pending', attempts: 0 });
+    expect(storage.data['user-a']!.items).toHaveLength(1);
+
+    // A sessão foi renovada com o servidor: o provedor drena a fila sozinho, uma vez.
+    testState.isLocalOnly = false;
+    await act(async () => {
+      root.render(<OfflineProvider storage={storage} apiImpl={bundle.api} checkOnlineImpl={async () => true}><Probe /></OfflineProvider>);
+      await flush();
+    });
+    expect(bundle.calls).toEqual(['POST expense Cafe ficticio 11111111-1111-4111-8111-111111111111']);
+    expect(latest!.items).toEqual([]);
+    expect(storage.data['user-a']!.items).toEqual([]);
   });
 });

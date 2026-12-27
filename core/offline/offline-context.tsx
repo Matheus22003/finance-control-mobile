@@ -47,7 +47,7 @@ type ProviderProps = PropsWithChildren<{
  * ao voltar para o app, quando a rede muda e a cada 20 s enquanto houver pendência.
  */
 export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }: ProviderProps) {
-  const { user, isRestoring, accessToken, authorizedRequest } = useAuth();
+  const { user, isRestoring, accessToken, authorizedRequest, isLocalOnly } = useAuth();
   const notifyRefreshHint = useNotifyRefreshHint();
   const userId = !isRestoring && accessToken ? user?.id ?? null : null;
   const [snapshot, setSnapshot] = useState<{ items: OfflineItem[]; online: boolean; checked: boolean }>({ items: [], online: false, checked: false });
@@ -101,6 +101,14 @@ export function OfflineProvider({ children, storage, checkOnlineImpl, apiImpl }:
   useEffect(() => {
     void controller.setActiveUser(userId);
   }, [controller, userId]);
+
+  // Item 14: a sessão local (aberta sem rede) virou sessão de verdade — a fila drena com o token real.
+  const wasLocalOnly = useRef(Boolean(isLocalOnly));
+  useEffect(() => {
+    const previous = wasLocalOnly.current;
+    wasLocalOnly.current = Boolean(isLocalOnly);
+    if (previous && !isLocalOnly && controller.activeUser) void controller.syncNow();
+  }, [controller, isLocalOnly]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener?.('change', nextState => {

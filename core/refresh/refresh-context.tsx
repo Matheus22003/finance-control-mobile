@@ -24,6 +24,15 @@ export function RefreshProvider({ children }: PropsWithChildren) {
   const [revision, setRevision] = useState(0);
   const appStateRef = useRef<string | null | undefined>(AppState.currentState);
   const lastForegroundBumpAtRef = useRef(0);
+  // Item 14: a sessão local (aberta sem rede com a opção ligada) acaba quando a renovação com o
+  // servidor dá certo. Nesse instante as telas relêem os dados frescos e o selo sai.
+  const { isLocalOnly } = useAuth();
+  const wasLocalOnly = useRef(Boolean(isLocalOnly));
+  useEffect(() => {
+    const previous = wasLocalOnly.current;
+    wasLocalOnly.current = Boolean(isLocalOnly);
+    if (previous && !isLocalOnly) setRevision(current => current + 1);
+  }, [isLocalOnly]);
 
   const notifyRefreshHint = useCallback(() => {
     setRevision(current => current + 1);

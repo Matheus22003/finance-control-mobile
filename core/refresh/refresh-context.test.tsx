@@ -16,6 +16,7 @@ const testState = vi.hoisted(() => ({
   getReportOverview: vi.fn(),
   routerPush: vi.fn(),
   signOut: vi.fn(),
+  isLocalOnly: false,
 }));
 
 vi.mock('react-native', async () => {
@@ -98,6 +99,7 @@ vi.mock('@/core/auth/auth-context', () => ({
   useAuth: () => ({
     accessToken: testState.accessToken,
     isRestoring: testState.isRestoring,
+    isLocalOnly: testState.isLocalOnly,
     user: testState.user,
     signOut: testState.signOut,
     authorizedRequest: async <T,>(op: (token: string) => Promise<T>) => {
@@ -167,6 +169,7 @@ describe('screen refresh coordination', () => {
     testState.getReportOverview.mockReset();
     testState.routerPush.mockReset();
     testState.signOut.mockReset();
+    testState.isLocalOnly = false;
   });
 
   afterEach(async () => {
@@ -555,5 +558,42 @@ describe('screen refresh coordination', () => {
       await Promise.resolve();
     });
     expect(normalizeSpaces(getAllText(root))).toContain('R$ 300,00');
+  });
+
+  it('item 14 (C5): quando a sessão local (aberta sem internet) vira sessão de verdade, as telas relêem os dados frescos', async () => {
+    const loads: string[] = [];
+    function Probe() {
+      const load = useCallback(() => {
+        loads.push('load');
+      }, []);
+      useScreenRefresh(load);
+      return null;
+    }
+    const root = createRoot({ textComponentTypes: ['Text'], publicTextComponentTypes: ['Text'] });
+    roots.push(root);
+    const render = async () => {
+      await act(async () => {
+        root.render(
+          <RefreshProvider>
+            <Probe />
+          </RefreshProvider>,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    // Abriu sem rede com os dados locais: a tela leu os dados guardados (tentativa que a sessão local serve da cache).
+    testState.isLocalOnly = true;
+    await render();
+    expect(loads).toHaveLength(1);
+
+    // Continua a ser sessão local: re-render não relê.
+    await render();
+    expect(loads).toHaveLength(1);
+
+    // A renovação com o servidor deu certo: a sessão deixa de ser local e a tela relê sem tocar em nada.
+    testState.isLocalOnly = false;
+    await render();
+    expect(loads).toHaveLength(2);
   });
 });
