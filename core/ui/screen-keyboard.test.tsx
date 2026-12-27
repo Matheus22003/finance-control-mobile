@@ -10,6 +10,20 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const testState = vi.hoisted(() => ({ os: 'android' as 'android' | 'ios' }));
 
+/** Teclado dublado: os listeners ficam aqui e o teste dispara keyboardDidShow/Hide à vontade. */
+const keyboardDouble = vi.hoisted(() => {
+  const listeners: Record<string, Array<() => void>> = {};
+  return {
+    listeners,
+    addListener: (event: string, handler: () => void) => {
+      (listeners[event] ??= []).push(handler);
+      return { remove: () => { listeners[event] = (listeners[event] ?? []).filter(h => h !== handler); } };
+    },
+    emit: (event: string) => { for (const handler of [...(listeners[event] ?? [])]) handler(); },
+    reset: () => { for (const key of Object.keys(listeners)) delete listeners[key]; },
+  };
+});
+
 // Mesmos hosts leves dos outros testes de tela: o react-native de verdade depende do código nativo.
 vi.mock('react-native', async () => {
   const React = await import('react');
@@ -17,6 +31,7 @@ vi.mock('react-native', async () => {
     React.createElement(name, props, props.children);
 
   return {
+    Keyboard: { addListener: keyboardDouble.addListener },
     KeyboardAvoidingView: host('KeyboardAvoidingView'),
     Platform: { get OS() { return testState.os; } },
     ScrollView: host('ScrollView'),
@@ -125,8 +140,9 @@ describe('Screen: rodapé fixo acima do teclado (UX-001)', () => {
     expect(children[0]).toBe(scroll);
     const footer = children[1]!;
     expect(footer.type).toBe('View');
-    // Com inset de baixo zero (dublê por omissão) o rodapé fica exactamente como antes do item 16.
-    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 12 });
+    // No Android o rodapé tem piso próprio de 48 dp mesmo sem inset (modo gestual): 12 + 48.
+    // É o item 16 — em gestual o sistema não entrega inset de baixo nenhum.
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
 
     // O botão vive só no rodapé, irmão do ScrollView: não é alcançado pelo conteúdo que rola.
     const salvar = byType(root, 'View').find(view => view.props.testID === 'salvar')!;
@@ -160,8 +176,10 @@ describe('Screen: rodapé fixo acima do teclado (UX-001)', () => {
   });
 });
 
+// O pacote real dá os inset em dp, não em píxeis: os 126 px do M30 (densidade 2,625) são 48 dp.
 describe('Screen: rodapé soma o inset de baixo (item 16)', () => {
   afterEach(async () => {
+    keyboardDouble.reset();
     for (const root of roots.splice(0)) {
       await act(async () => {
         root.unmount();
@@ -169,26 +187,66 @@ describe('Screen: rodapé soma o inset de baixo (item 16)', () => {
     }
   });
 
-  it('em modo de 3 botões (inset de baixo 126 no M30) o rodapé ganha os 126 px por cima dos 12 fixos', async () => {
+  it('em modo de 3 botões (inset de baixo 48 dp = 126 px no M30) o rodapé ganha os 48 dp por cima dos 12 fixos', async () => {
     const root = await render(
       <Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>,
-      { ...ZERO_INSETS, bottom: 126 },
+      { ...ZERO_INSETS, bottom: 48 },
     );
 
-    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 138 });
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
   });
 
-  it('em modo gestual (inset de baixo 24) o rodapé soma na mesma, sem duplicar', async () => {
+  it('em modo gestual o sistema entrega inset 0 dp e mesmo assim o rodapé sobe: piso de 48 dp', async () => {
     const root = await render(
       <Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>,
-      { ...ZERO_INSETS, bottom: 24 },
+      ZERO_INSETS,
     );
 
-    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 36 });
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
   });
 
-  it('tela sem rodapé não ganha espaço no fundo, mesmo com inset de baixo 126', async () => {
-    const root = await render(<Screen><Text>conteudo</Text></Screen>, { ...ZERO_INSETS, bottom: 126 });
+  it('em modo gestual com inset pequeno (2 dp) manda o piso de 48 dp, nao o inset', async () => {
+    const root = await render(
+      <Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>,
+      { ...ZERO_INSETS, bottom: 2 },
+    );
+
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
+  });
+
+  it('com o teclado aberto o piso desliga: quem manda e o teclado, sem folga a dobrar', async () => {
+    const root = await render(
+      <Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>,
+      ZERO_INSETS,
+    );
+    expect(footerStyle(root).paddingBottom).toBe(60);
+
+    await act(async () => {
+      keyboardDouble.emit('keyboardDidShow');
+    });
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 12 });
+
+    await act(async () => {
+      keyboardDouble.emit('keyboardDidHide');
+    });
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
+  });
+
+  it('com o teclado aberto mas inset cheio de 3 botoes, o inset continua a contar', async () => {
+    const root = await render(
+      <Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>,
+      { ...ZERO_INSETS, bottom: 48 },
+    );
+
+    await act(async () => {
+      keyboardDouble.emit('keyboardDidShow');
+    });
+    // Sem piso (teclado aberto), mas o inset que o sistema dá não se deita fora.
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 60 });
+  });
+
+  it('tela sem rodapé não ganha espaço no fundo, mesmo com inset de baixo 48 dp', async () => {
+    const root = await render(<Screen><Text>conteudo</Text></Screen>, { ...ZERO_INSETS, bottom: 48 });
 
     // Só a View de conteúdo dentro do ScrollView: nenhum rodapé, nenhum padding extra.
     const views = byType(root, 'View');
@@ -196,5 +254,12 @@ describe('Screen: rodapé soma o inset de baixo (item 16)', () => {
     expect(views[0]!.props.style).toEqual({ flexGrow: 1, padding: 20, gap: 16 });
     const kav = byType(root, 'KeyboardAvoidingView')[0]!;
     expect(kav.children.filter((child): child is TestInstance => typeof child !== 'string')).toHaveLength(1);
+  });
+
+  it('no iOS o piso do Android não se aplica: com inset 0 o rodapé fica nos 12 dp', async () => {
+    testState.os = 'ios';
+    const root = await render(<Screen avoidKeyboard footer={<View testID="salvar" />}><View /></Screen>, ZERO_INSETS);
+
+    expect(footerStyle(root)).toEqual({ paddingHorizontal: 20, paddingTop: 12, paddingBottom: 12 });
   });
 });
