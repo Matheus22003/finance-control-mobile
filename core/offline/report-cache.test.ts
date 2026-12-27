@@ -25,6 +25,7 @@ vi.mock('expo-file-system', () => {
       return value;
     }
     async write(content: string) { files.set(this.path, content); }
+    delete() { files.delete(this.path); }
   }
   return { Directory, File, Paths: { document: '/documentos' } };
 });
@@ -68,6 +69,31 @@ describe('last loaded report cache', () => {
     expect(await cache.load('user-a')).toBeNull();
     files.set('/documentos/offline-reports/report-user-a.json', JSON.stringify({ from: '2026-07', to: '2026-12', savedAt: 'x', report: { finance: {} } }));
     expect(await cache.load('user-a')).toBeNull();
+  });
+
+  it('item 14 (C6): o ficheiro identifica a conta dona e recusa um relatório copiado de outra conta', async () => {
+    const cache = createReportCache();
+    await cache.save('user-a', { from: '2026-07', to: '2026-12', savedAt: '2026-12-23T10:00:00Z', report });
+    expect(JSON.parse(files.get('/documentos/offline-reports/report-user-a.json')!).userId).toBe('user-a');
+    // Cópia do relatório de A com o nome de B: o conteúdo ainda diz user-a, por isso é recusado.
+    files.set('/documentos/offline-reports/report-user-b.json', files.get('/documentos/offline-reports/report-user-a.json')!);
+    expect(await cache.load('user-b')).toBeNull();
+    expect(await cache.load('user-a')).not.toBeNull();
+  });
+
+  it('item 14 (O4): remove apaga o relatório guardado da conta e não toca nas outras', async () => {
+    const cache = createReportCache();
+    const entry = { from: '2026-07', to: '2026-12', savedAt: '2026-12-23T10:00:00Z', report };
+    await cache.save('user-a', entry);
+    await cache.save('user-b', entry);
+    await cache.remove!('user-a');
+    expect(await cache.load('user-a')).toBeNull();
+    expect(await cache.load('user-b')).not.toBeNull();
+    await expect(cache.remove!('user-a')).resolves.toBeUndefined();
+    const memory = createMemoryReportCache();
+    await memory.save('user-a', entry);
+    await memory.remove!('user-a');
+    expect(await memory.load('user-a')).toBeNull();
   });
 
   it('provides a memory cache for when the file module is unavailable', async () => {

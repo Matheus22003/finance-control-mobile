@@ -3,6 +3,7 @@ import { Keyboard, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View 
 import type { RefreshControlProps, ScrollViewProps } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { StaleDataBadge } from '@/components/StaleDataBadge';
 import { useColorScheme } from '@/components/useColorScheme';
 import { palette } from '@/constants/Colors';
 
@@ -70,7 +71,11 @@ export function Screen({
           keyboardShouldPersistTaps={keyboardShouldPersistTaps}
           keyboardDismissMode={keyboardDismissMode}
         >
-          <View style={styles.content}>{children}</View>
+          <View style={styles.content}>
+            {/* Item 14 (C2): o selo de dados desatualizados aparece no topo de todas as telas, sem tocar em nada. */}
+            <StaleDataBadge />
+            {children}
+          </View>
         </ScrollView>
         {footer != null ? (
           // Item 16: o rodapé soma o inset de baixo para o botão ficar inteiro acima da barra do

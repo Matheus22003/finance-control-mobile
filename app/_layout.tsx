@@ -41,6 +41,7 @@ export default function RootLayout() {
               <Stack.Screen name="group/[id]" />
               <Stack.Screen name="settlement" />
               <Stack.Screen name="transaction-edit" />
+              <Stack.Screen name="settings" />
             </Stack>
           </NoticeProvider>
         </OfflineProvider>

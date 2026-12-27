@@ -8,6 +8,8 @@ export type CachedReport = { from: string; to: string; savedAt: string; report: 
 export type ReportCache = {
   load(userId: string): Promise<CachedReport | null>;
   save(userId: string, entry: CachedReport): Promise<void>;
+  /** Apaga o relatório guardado desta conta (item 14: desligar a opção e terminar sessão limpam). */
+  remove?(userId: string): Promise<void>;
 };
 
 const REPORT_DIRECTORY = 'offline-reports';
@@ -16,14 +18,23 @@ function safeName(userId: string): string {
   return userId.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
-function parseCached(raw: string): CachedReport | null {
+function parseCached(value: Partial<CachedReport> | null | undefined): CachedReport | null {
+  if (!value || typeof value.from !== 'string' || typeof value.to !== 'string' || typeof value.savedAt !== 'string') return null;
+  const report = value.report as Partial<ReportOverview> | undefined;
+  if (!report || typeof report !== 'object' || !report.finance || !report.highlights || !report.debts) return null;
+  if (typeof report.fromMonth !== 'string' || typeof report.toMonth !== 'string') return null;
+  return { from: value.from, to: value.to, savedAt: value.savedAt, report: report as ReportOverview };
+}
+
+/**
+ * Item 14 (C6): o ficheiro no disco identifica a conta dona. Um ficheiro copiado ou renomeado de
+ * outra conta é recusado na leitura — nunca é mostrado a quem não o guardou.
+ */
+function parseStoredReport(raw: string, userId: string): CachedReport | null {
   try {
-    const value = JSON.parse(raw) as Partial<CachedReport> | null;
-    if (!value || typeof value.from !== 'string' || typeof value.to !== 'string' || typeof value.savedAt !== 'string') return null;
-    const report = value.report as Partial<ReportOverview> | undefined;
-    if (!report || typeof report !== 'object' || !report.finance || !report.highlights || !report.debts) return null;
-    if (typeof report.fromMonth !== 'string' || typeof report.toMonth !== 'string') return null;
-    return { from: value.from, to: value.to, savedAt: value.savedAt, report: report as ReportOverview };
+    const stored = JSON.parse(raw) as { userId?: unknown; entry?: Partial<CachedReport> } | null;
+    if (!stored || typeof stored.userId !== 'string' || stored.userId !== userId) return null;
+    return parseCached(stored.entry);
   } catch {
     return null;
   }
@@ -39,6 +50,9 @@ export function createMemoryReportCache(): ReportCache & { data: Record<string, 
     async save(userId, entry) {
       data[userId] = entry;
     },
+    async remove(userId) {
+      delete data[userId];
+    },
   };
 }
 
@@ -52,7 +66,7 @@ export function createFileReportCache(): ReportCache {
       try {
         const file = reportFile(userId);
         if (!file.exists) return null;
-        return parseCached(await file.text());
+        return parseStoredReport(await file.text(), userId);
       } catch {
         return null;
       }
@@ -63,9 +77,17 @@ export function createFileReportCache(): ReportCache {
         if (!directory.exists) directory.create({ intermediates: true, idempotent: true });
         const file = reportFile(userId);
         if (!file.exists) file.create({ intermediates: true, overwrite: true });
-        await file.write(JSON.stringify(entry));
+        await file.write(JSON.stringify({ userId, entry }));
       } catch {
         // Sem cache em disco o relatório continua valendo em memória enquanto a tela estiver aberta.
+      }
+    },
+    async remove(userId) {
+      try {
+        const file = reportFile(userId);
+        if (file.exists) file.delete();
+      } catch {
+        // Já não existe.
       }
     },
   };

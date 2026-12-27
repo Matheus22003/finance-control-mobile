@@ -10,8 +10,12 @@ import { getSettlement, recordSettlementTransfer, type Settlement, type Simplifi
 import { useAuth } from '@/core/auth/auth-context';
 import { money } from '@/core/finance/money';
 import { useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
+
+// B2: na sessão local (aberta sem internet) registrar transferência precisa da rede; fica desligado com aviso honesto.
+export const READ_ONLY_SETTLEMENT_TEXT = 'Sem internet: registrar a transferência precisa da rede para isto.';
 
 export default function SettlementScreen() {
   const c = palette[useColorScheme() ?? 'light'];
@@ -19,6 +23,10 @@ export default function SettlementScreen() {
   const offline = useOffline();
   const offlineRef = useRef(offline.offline);
   offlineRef.current = offline.offline;
+  // B2: sessão local = dados guardados; registrar transferência fica desligado.
+  const localOnly = useLocalData().stale;
+  const localOnlyRef = useRef(localOnly);
+  localOnlyRef.current = localOnly;
   const [plan, setPlan] = useState<Settlement | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, showNotice, closeNotice] = useNoticeDialog();
@@ -27,7 +35,8 @@ export default function SettlementScreen() {
   const loadRequestId = useRef(0);
   const load = useCallback(async (force = false) => {
     const requestId = ++loadRequestId.current;
-    if (!force && offlineRef.current) {
+    if (!force && offlineRef.current && !localOnlyRef.current) {
+      // Na sessão local (item 14), mesmo sem rede, o plano guardado aparece: vem da cache de leitura.
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
       return;
     }
@@ -37,7 +46,10 @@ export default function SettlementScreen() {
       setPlan(nextPlan);
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
-      if (!offlineRef.current) showNotice('Não foi possível calcular', 'Tente novamente.');
+      if (!offlineRef.current) {
+        if (localOnlyRef.current) showNotice('Sem internet', 'Sem internet: calcular a liquidação precisa da rede para isto. Conecte-se e tente novamente.', 'info');
+        else showNotice('Não foi possível calcular', 'Tente novamente.');
+      }
     } finally {
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
     }
@@ -53,6 +65,11 @@ export default function SettlementScreen() {
   }
 
   async function record(transfer: SimplifiedTransfer) {
+    if (localOnly) {
+      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.
+      showNotice('Sem internet', needsNetworkNotice('registrar a transferência'), 'info');
+      return;
+    }
     if (offline.offline) {
       blockOffline('registrar a transferência');
       return;
@@ -65,13 +82,15 @@ export default function SettlementScreen() {
 
   if (isRestoring) return null;
   if (!accessToken) return <Redirect href="/login" />;
-  const blocked = offline.offline;
+  // Sem servidor de verdade (offline): só o cartão de verificação. Na sessão local, o plano guardado aparece para consulta.
+  const blocked = offline.offline && !localOnly;
   return (
     <Screen refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={c.primary} />}>
       <Pressable onPress={() => router.back()}><Text style={[s.back, { color: c.primary }]}>‹ Voltar</Text></Pressable>
       <Text style={[s.title, { color: c.text }]}>Liquidação simplificada</Text>
       <Text style={[s.muted, { color: c.textMuted }]}>O Finance Control calcula o menor conjunto de transferências para fechar as dívidas abertas.</Text>
       {blocked ? <OfflineNotice message={offlineAction ?? 'calcular a liquidação e registrar transferências'} onRetry={retry} /> : null}
+      {localOnly ? <Text style={[s.muted, { color: c.warning }]}>{`${READ_ONLY_SETTLEMENT_TEXT} ${needsNetworkNotice('registrar a transferência')}`}</Text> : null}
       {!blocked && loading && !plan ? <ActivityIndicator color={c.primary} /> : !blocked && plan ? (
         <>
           <View style={[s.summary, { backgroundColor: c.primary }]}>
@@ -88,7 +107,7 @@ export default function SettlementScreen() {
               </View>
               <Text style={[s.amount, { color: c.primary }]}>{money(transfer.amount)}</Text>
               {transfer.fromPerson.isCurrentUser ? (
-                <Pressable accessibilityRole="button" accessibilityLabel={`Registrar transferência para ${transfer.toPerson.name}`} onPress={() => void record(transfer)}>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Registrar transferência para ${transfer.toPerson.name}`} accessibilityState={{ disabled: localOnly }} disabled={localOnly} style={localOnly ? { opacity: .5 } : undefined} onPress={() => void record(transfer)}>
                   <Text style={[s.record, { color: c.primary }]}>Registrar</Text>
                 </Pressable>
               ) : null}

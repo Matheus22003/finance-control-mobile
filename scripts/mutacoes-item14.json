@@ -1,0 +1,475 @@
+[
+  {
+    "id": "M1",
+    "what": "Padrão passa a ligado: openOfflineEnabled nasce true em vez de false",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "const [openOfflineEnabled, setOpenOfflineEnabled] = useState(false);",
+        "new": "const [openOfflineEnabled, setOpenOfflineEnabled] = useState(true);"
+      }
+    ]
+  },
+  {
+    "id": "M1b",
+    "what": "Arranque local deixa de exigir a opção: sem registo (ou desligado) abre sessão local na mesma",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "const enabled = Boolean(option && option.userId === userId && option.enabled);",
+        "new": "const enabled = Boolean(option && option.userId === userId);"
+      }
+    ],
+    "expect": "equivalent",
+    "reason": "parseOpenOfflineOption recusa qualquer registo com enabled !== true (open-offline-option.ts; teste unitario em open-offline-option.test.ts), por isso a opcao lida em accept nunca tem enabled falso; tirar && option.enabled nao muda comportamento observavel. O caso real (registo enabled:false no armazenamento) esta testado e nao abre sessao local."
+  },
+  {
+    "id": "M2a",
+    "what": "Ecrã de configurações deixa de ter o guard de sessão (abre sem login)",
+    "edits": [
+      {
+        "file": "app/settings.tsx",
+        "old": "  if (!accessToken || !user) return <Redirect href=\"/login\" />;",
+        "new": "  // mutação M2a: guard removido"
+      }
+    ]
+  },
+  {
+    "id": "M2b",
+    "what": "setOpenOffline aceita ligar na sessão local (defesa de O2 no provedor removida)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "      if (!user || !realSession) return false;\n",
+        "new": "      if (!user) return false;\n"
+      },
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "    const realSession = Boolean(session.accessToken) && !localOnlyRef.current;\n",
+        "new": "    const realSession = Boolean(session.accessToken);\n"
+      },
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "      if (saved === 0 || !savedAt || !hasHomeSummary) {\n        await forgetLocalData();\n        return false;\n      }\n",
+        "new": "      if (saved === 0 || !savedAt || !hasHomeSummary) {\n        // mutação M2b: aceita ligar sem dados guardados\n      }\n"
+      }
+    ]
+  },
+  {
+    "id": "M3",
+    "what": "Desligar a opção não apaga os dados locais (só tira o registo e o estado)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "    await forgetLocalData();\n    if (localOnlyRef.current) {\n      localOnlyRef.current = false;",
+        "new": "    await clearOpenOfflineOption();\n    enabledRef.current = false;\n    setOpenOfflineEnabled(false);\n    setLastSyncedAt(null);\n    if (localOnlyRef.current) {\n      localOnlyRef.current = false;"
+      }
+    ]
+  },
+  {
+    "id": "M4",
+    "what": "signOut não limpa os dados locais nem a opção (só tira o refresh token e a sessão)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "    } finally {\n      await erase();\n    }\n  }, [authorizedRequest, erase, session.accessToken]);",
+        "new": "    } finally {\n      await clearRefreshToken();\n      localOnlyRef.current = false;\n      setLocalOnlyState(false);\n      setSession(clearSession);\n    }\n  }, [authorizedRequest, erase, session.accessToken]);"
+      }
+    ]
+  },
+  {
+    "id": "M5",
+    "what": "Opção desligada (sem registo) deixa de pedir login: abre sessão local mesmo assim",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "if (option && refreshToken) await openLocalSession(option);",
+        "new": "if (refreshToken) await openLocalSession(option ?? { version: 1, userId: 'user-a', enabled: true, user: { id: 'user-a', email: 'a@example.invalid', displayName: 'Pessoa A' } });"
+      }
+    ]
+  },
+  {
+    "id": "M6",
+    "what": "Selo de desatualizado nunca é desenhado (o componente devolve null)",
+    "edits": [
+      {
+        "file": "components/StaleDataBadge.tsx",
+        "old": "  if (!stale) return null;",
+        "new": "  return null;"
+      }
+    ]
+  },
+  {
+    "id": "M6b",
+    "what": "Selo diz «Offline» em vez de «Desatualizado desde …» (perde a hora dos dados)",
+    "edits": [
+      {
+        "file": "core/offline/local-data-context.ts",
+        "old": "  return formatted ? `Desatualizado desde ${formatted}` : 'Desatualizado';",
+        "new": "  return formatted ? 'Offline' : 'Desatualizado';"
+      }
+    ]
+  },
+  {
+    "id": "M6c",
+    "what": "Sessão local apresenta-se como fresca: o estado publicado diz stale=false (selo nunca sai)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "const localData = useMemo<LocalDataState>(() => ({ stale: localOnly, lastSyncedAt, retry: renewSession }), [lastSyncedAt, localOnly, renewSession]);",
+        "new": "const localData = useMemo<LocalDataState>(() => ({ stale: false, lastSyncedAt, retry: renewSession }), [lastSyncedAt, localOnly, renewSession]);"
+      }
+    ]
+  },
+  {
+    "id": "M7",
+    "what": "401 tratado como falha de rede: isSessionRejected deixa de reconhecer o 401",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;",
+        "new": "return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429 && error.status !== 401;"
+      }
+    ]
+  },
+  {
+    "id": "M8",
+    "what": "Cache de leitura deixa de ser por conta: um só ficheiro e o dono gravado no ficheiro é ignorado",
+    "edits": [
+      {
+        "file": "core/offline/read-cache.ts",
+        "old": "return new File(Paths.document, READ_DIRECTORY, `cache-${safeName(userId)}.json`);",
+        "new": "return new File(Paths.document, READ_DIRECTORY, 'cache-shared.json');"
+      },
+      {
+        "file": "core/offline/read-cache.ts",
+        "old": "if (typeof value.userId !== 'string' || value.userId !== userId) return null;",
+        "new": "if (typeof value.userId !== 'string') return null;"
+      }
+    ]
+  },
+  {
+    "id": "M8b",
+    "what": "Relatório guardado deixa de ser por conta: o dono gravado no ficheiro é ignorado",
+    "edits": [
+      {
+        "file": "core/offline/report-cache.ts",
+        "old": "if (!stored || typeof stored.userId !== 'string' || stored.userId !== userId) return null;",
+        "new": "if (!stored || typeof stored.userId !== 'string') return null;"
+      }
+    ]
+  },
+  {
+    "id": "M9",
+    "what": "OfflineReadError dado como falha terminal: o item sai da fila em vez de esperar (perde o item)",
+    "edits": [
+      {
+        "file": "core/offline/controller.ts",
+        "old": "        } else if (failure.kind === 'auth') {\n          this.update(userId, queue2 => Q.patchItem(queue2, id, { status: 'pending', attempts: priorFailures, error: failure.message }));\n          outcome = 'auth';",
+        "new": "        } else if (failure.kind === 'auth') {\n          this.update(userId, queue2 => Q.removeItem(queue2, id));\n          outcome = 'auth';"
+      }
+    ]
+  },
+  {
+    "id": "M9b",
+    "what": "A drenagem inverte a ordem da fila (escolhe a última operação pendente em vez da primeira) — M9 na versão que a QA Release mediu",
+    "edits": [
+      {
+        "file": "core/offline/controller.ts",
+        "old": "      const due = queue.items.find(item => item.status === 'pending' && (!item.nextAttemptAt || Date.parse(item.nextAttemptAt) <= now));\n",
+        "new": "      const due = [...queue.items].reverse().find(item => item.status === 'pending' && (!item.nextAttemptAt || Date.parse(item.nextAttemptAt) <= now));\n"
+      }
+    ]
+  },
+  {
+    "id": "M10",
+    "what": "Renovação aceite não limpa a sessão local (o selo fica depois de sincronizar)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "        if (localOnlyRef.current) {\n          // A rede voltou e o servidor aceitou a sessão: deixa de ser leitura local.\n          localOnlyRef.current = false;\n          setLocalOnlyState(false);\n        }\n        return response.accessToken;",
+        "new": "        if (localOnlyRef.current) {\n          // mutação M10: o selo fica depois de sincronizar.\n        }\n        return response.accessToken;"
+      }
+    ]
+  },
+  {
+    "id": "B1a",
+    "what": "Ligar a opção volta a gravar retrato vazio sem reler (o defeito original do B1): diz que ligou sem dados",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "        saved = await warmLocalData(authorizedRequest);\n",
+        "new": "        saved = 0; // mutação B1a: não relê\n"
+      },
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "      const hasHomeSummary = hasHomeEntryRead(snapshotRef.current.entries);\n      if (saved === 0 || !savedAt || !hasHomeSummary) {\n        await forgetLocalData();\n        return false;\n      }\n",
+        "new": "      const hasHomeSummary = hasHomeEntryRead(snapshotRef.current.entries);\n      if (Object.keys(snapshotRef.current.entries).length === 0 || !savedAt || !hasHomeSummary) {\n        setOpenOfflineEnabled(true);\n        return true;\n      }\n"
+      }
+    ]
+  },
+  {
+    "id": "B1b",
+    "what": "Sessão local abre com retrato vazio (sem dados guardados) em vez de pedir login",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "    if (!stored.savedAt || Object.keys(stored.entries).length === 0 || !hasHomeEntryRead(stored.entries)) {\n      accountRef.current = option.userId;\n      await forgetLocalData();\n      return false;\n    }\n",
+        "new": "    // mutação B1b: abre mesmo sem dados guardados\n"
+      }
+    ]
+  },
+  {
+    "id": "B1c",
+    "what": "Ligar não persiste o retrato antes de resolver: a promessa vale sem os dados estarem em disco",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "      const savedAt = snapshotRef.current.savedAt;\n      await persistSnapshot();\n",
+        "new": "      const savedAt = snapshotRef.current.savedAt;\n      // mutação B1c: não grava em disco antes de resolver\n"
+      }
+    ]
+  },
+  {
+    "id": "B1c2",
+    "what": "Aceitação volta a exigir só o número de leituras (saved === 0) em vez da chave do Início: 11/12 sem o resumo passa a ligar",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "      const hasHomeSummary = hasHomeEntryRead(snapshotRef.current.entries);\n      if (saved === 0 || !savedAt || !hasHomeSummary) {\n",
+        "new": "      const hasHomeSummary = hasHomeEntryRead(snapshotRef.current.entries);\n      void hasHomeSummary;\n      if (saved === 0 || !savedAt) {\n"
+      }
+    ]
+  },
+  {
+    "id": "B1d",
+    "what": "Abertura da sessão local deixa de exigir o resumo guardado (retrato sem o Início abre na mesma)",
+    "edits": [
+      {
+        "file": "core/auth/auth-context.tsx",
+        "old": "    if (!stored.savedAt || Object.keys(stored.entries).length === 0 || !hasHomeEntryRead(stored.entries)) {\n",
+        "new": "    if (!stored.savedAt || Object.keys(stored.entries).length === 0) {\n"
+      }
+    ]
+  },
+  {
+    "id": "B1e",
+    "what": "O predicado da chave de entrada deixa de olhar para o resumo (devolve sempre verdadeiro)",
+    "edits": [
+      {
+        "file": "core/offline/warm-local-data.ts",
+        "old": "  return Object.prototype.hasOwnProperty.call(entries, HOME_ENTRY_READ_PATH);\n",
+        "new": "  return entries !== undefined;\n"
+      }
+    ]
+  },
+  {
+    "id": "W1",
+    "what": "O aquecimento devolve 1 se qualquer leitura entrou (em vez do número real): a aceitação deixaria de distinguir 1 de 12",
+    "edits": [
+      {
+        "file": "core/offline/warm-local-data.ts",
+        "old": "  const results = await Promise.allSettled(reads.map(read => run(read)));\n  return results.filter(result => result.status === 'fulfilled').length;\n",
+        "new": "  const results = await Promise.allSettled(reads.map(read => run(read)));\n  return results.some(result => result.status === 'fulfilled') ? 1 : 0;\n"
+      }
+    ]
+  },
+  {
+    "id": "HONESTIDADE-Inicio",
+    "what": "O Início passa a culpar o servidor quando o resumo não está guardado na sessão local (a mutação que sobreviveu ao head 0c1c2f9b)",
+    "edits": [
+      {
+        "file": "app/(tabs)/index.tsx",
+        "old": "localOnly ? 'Sem internet: o resumo não está guardado neste aparelho. Conecte-se para atualizar.' : 'Não foi possível carregar o dashboard.'",
+        "new": "'Não foi possível carregar o dashboard.'"
+      }
+    ]
+  },
+  {
+    "id": "HONESTIDADE-Financas",
+    "what": "Finanças passa a culpar o servidor no mês sem cópia guardada (sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "<Text accessibilityRole=\"alert\" style={[s.name, { color: colors.text }]}>{localOnly ? 'Sem internet' : 'Não foi possível carregar os lançamentos'}</Text>",
+        "new": "<Text accessibilityRole=\"alert\" style={[s.name, { color: colors.text }]}>{'Não foi possível carregar os lançamentos'}</Text>"
+      }
+    ]
+  },
+  {
+    "id": "HONESTIDADE-Financas-orcamento",
+    "what": "Finanças passa a culpar o servidor no resumo do orçamento de um mês sem cópia guardada na sessão local",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "      ? `Sem internet: o orçamento de ${formatMonth(selectedMonth)} não está guardado neste aparelho.`\n",
+        "new": "      ? `Não foi possível atualizar o orçamento de ${formatMonth(selectedMonth)} agora. Tente novamente em instantes.`\n"
+      }
+    ]
+  },
+  {
+    "id": "HONESTIDADE-Relatorios",
+    "what": "Relatórios passa a culpar o servidor (mensagem genérica) no período sem relatório guardado na sessão local",
+    "edits": [
+      {
+        "file": "app/(tabs)/reports.tsx",
+        "old": "            {localOnly\n              ? 'Sem internet: este relatório não está guardado neste aparelho. Conecte-se e tente novamente.'\n              : 'Verifique sua conexão e tente novamente.'}\n",
+        "new": "            {localOnly\n              ? 'Verifique sua conexão e tente novamente.'\n              : 'Verifique sua conexão e tente novamente.'}\n"
+      }
+    ]
+  },
+  {
+    "id": "B2-fin-budget",
+    "what": "Finanças: guarda do orçamento removida (salvar orçamento volta a tentar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "  async function saveBudget() { if (localOnly) return showNotice(NETWORK_ONLY_TITLE, needsNetworkNotice('salvar o orçamento'), 'info');",
+        "new": "  async function saveBudget() {"
+      }
+    ]
+  },
+  {
+    "id": "B2-fin-goal",
+    "what": "Finanças: guarda da meta removida (criar meta volta a tentar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "  async function saveGoal() { if (localOnly) return showNotice(NETWORK_ONLY_TITLE, needsNetworkNotice('criar a meta'), 'info');",
+        "new": "  async function saveGoal() {"
+      }
+    ]
+  },
+  {
+    "id": "B2-fin-recurring",
+    "what": "Finanças: guarda da recorrência removida (criar recorrência volta a tentar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "  async function saveRecurring() { if (localOnly) return showNotice(NETWORK_ONLY_TITLE, needsNetworkNotice('criar a recorrência'), 'info');",
+        "new": "  async function saveRecurring() {"
+      }
+    ]
+  },
+  {
+    "id": "B2-fin-disabled",
+    "what": "Finanças: botão «Salvar orçamento» deixa de ficar desligado na sessão local",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "<Button label=\"Salvar orçamento\" onPress={() => void saveBudget()} colors={colors} disabled={saving || localOnly} loading={saving} />",
+        "new": "<Button label=\"Salvar orçamento\" onPress={() => void saveBudget()} colors={colors} disabled={saving} loading={saving} />"
+      }
+    ]
+  },
+  {
+    "id": "B2-debts-pay",
+    "what": "Dívidas: guarda de confirmar/recusar pagamento removida (volta a culpar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/debts.tsx",
+        "old": "    if (localOnly) {\n      // B2: a sessão local não tem servidor; avisar, não fingir que tentou.\n      showNotice('Sem internet', needsNetworkNotice(accepted ? 'confirmar o pagamento' : 'recusar o pagamento'), 'info');\n      return;\n    }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B2-debts-hidden",
+    "what": "Dívidas: na sessão local os dados guardados deixam de aparecer (volta o cartão único de sem conexão)",
+    "edits": [
+      {
+        "file": "app/(tabs)/debts.tsx",
+        "old": "  const blocked = offline.offline && !localOnly;\n",
+        "new": "  const blocked = offline.offline;\n"
+      }
+    ]
+  },
+  {
+    "id": "B2-friends-invite",
+    "what": "Amigos: guarda do convite removida (convidar volta a falhar sem aviso honesto na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/friends.tsx",
+        "old": "    if (localOnly) {\n      showNotice(NETWORK_ONLY_TITLE, needsNetworkNotice('enviar o convite de amizade'), 'info');\n      return;\n    }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B2-reports-export",
+    "what": "Relatórios: guarda da exportação CSV removida (exportar volta a pedir ao servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/(tabs)/reports.tsx",
+        "old": "    if (localOnly) {\n      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.\n      showNotice('Sem internet', needsNetworkNotice('exportar o relatório em CSV'), 'info');\n      return;\n    }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B2-debt-detail",
+    "what": "Dívida (detalhe): guarda de registrar pagamento removida (volta a tentar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/debt/[id].tsx",
+        "old": "    if (localOnly) {\n      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.\n      showNotice('Sem internet', needsNetworkNotice('registrar o pagamento'), 'info');\n      return;\n    }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B2-settlement",
+    "what": "Liquidação: guarda de registrar transferência removida (volta a culpar o servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/settlement.tsx",
+        "old": "    if (localOnly) {\n      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.\n      showNotice('Sem internet', needsNetworkNotice('registrar a transferência'), 'info');\n      return;\n    }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B2-conversion",
+    "what": "Editar lançamento: guarda da troca de tipo removida (trocar o tipo volta a falhar com culpa no servidor na sessão local)",
+    "edits": [
+      {
+        "file": "app/transaction-edit.tsx",
+        "old": "        if (localOnly) {\n          // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.\n          showNotice('Sem internet', needsNetworkNotice('trocar o tipo do lançamento'), 'info');\n          return;\n        }\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "id": "B3a",
+    "what": "Configurações: «‹ Voltar» sem histórico deixa de ter saída (volta a chamar router.back() às cegas)",
+    "edits": [
+      {
+        "file": "app/settings.tsx",
+        "old": "    if (typeof router.canGoBack === 'function' && router.canGoBack()) {\n      router.back();\n      return;\n    }\n    router.replace('/');\n",
+        "new": "    router.back();\n"
+      }
+    ]
+  },
+  {
+    "id": "B3b",
+    "what": "Configurações: botão «Ir para o início» some da sessão local (fica só o ‹ Voltar)",
+    "edits": [
+      {
+        "file": "app/settings.tsx",
+        "old": "      {isLocalOnly ? (\n        // B3: saída garantida na sessão local (aberta sem internet), mesmo sem histórico para voltar.\n",
+        "new": "      {false ? (\n        // mutação B3b: sem botão de início na sessão local\n"
+      }
+    ]
+  },
+  {
+    "id": "B3c",
+    "what": "+not-found: o link de saída deixa de apontar para o início (/)",
+    "edits": [
+      {
+        "file": "app/+not-found.tsx",
+        "old": "<Link href=\"/\" accessibilityRole=\"link\" accessibilityLabel={NOT_FOUND_HOME_LABEL} style={styles.link}>",
+        "new": "<Link href=\"/login\" accessibilityRole=\"link\" accessibilityLabel={NOT_FOUND_HOME_LABEL} style={styles.link}>"
+      }
+    ]
+  }
+]

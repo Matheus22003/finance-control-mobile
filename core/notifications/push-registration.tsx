@@ -14,7 +14,7 @@ import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
  */
 export function PushRegistration() {
   const router = useRouter();
-  const { accessToken, isRestoring } = useAuth();
+  const { accessToken, isRestoring, isLocalOnly } = useAuth();
   const notifyRefreshHint = useNotifyRefreshHint();
   const routerRef = useRef(router);
   const notifyRefreshHintRef = useRef(notifyRefreshHint);
@@ -31,7 +31,8 @@ export function PushRegistration() {
       void registration?.unregister().catch(() => undefined);
     };
 
-    if (isRestoring || !accessToken) return cleanup;
+    // Item 14: na sessão local (aberta sem rede) não há token de verdade, logo não há registo de push.
+    if (isRestoring || !accessToken || isLocalOnly) return cleanup;
 
     void (async () => {
       try {
@@ -56,7 +57,7 @@ export function PushRegistration() {
     })();
 
     return cleanup;
-  }, [accessToken, isRestoring]);
+  }, [accessToken, isLocalOnly, isRestoring]);
 
   return null;
 }
