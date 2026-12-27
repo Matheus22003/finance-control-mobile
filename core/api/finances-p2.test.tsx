@@ -155,6 +155,11 @@ function pendenciasText(root: Root): string {
   return text.slice(start, end < 0 ? undefined : end);
 }
 
+/** Diálogo de aviso do design system aberto (Modal visível com o botão Entendi), ou null. */
+function noticeModal(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.type === 'Modal' && instance.props.visible === true && getTextContent(instance).includes('Entendi'), { includeSelf: true })[0] ?? null;
+}
+
 function json(body: unknown, status = 200) {
   return Response.json(body, { status });
 }
@@ -583,6 +588,55 @@ describe('UX-006: o cartão de Pendências só aparece quando há algo a ver', (
     expect(pendenciasText(root)).toContain('não sincronizou');
     expect(pendenciasText(root)).toContain('Tentar de novo');
     expect(pendenciasText(root)).toContain('Descartar');
+
+    // U6-3t (a): em `failed` o cartão deixa de prometer envio e diz que não foi possível enviar.
+    const card = pendenciasText(root);
+    expect(card).toContain('Não foi possível enviar 1 lançamento.');
+    expect(card).not.toContain('serão enviados');
+    expect(card).not.toContain('em instantes');
+    // U6-3t (b): o motivo aparece uma única vez no cartão, na linha do item; o subtítulo não o repete.
+    expect(card.split('O servidor recusou este lançamento.').length - 1).toBe(1);
+    // U6-3t (c): o motivo e os botões já estão no cartão no mesmo render em que o estado passa a
+    // `failed` — o aviso (modal) abre por cima, mas o cartão não espera por ele nem pelo Entendi.
+    expect(noticeModal(root)).not.toBeNull();
+    expect(card.indexOf('O servidor recusou este lançamento.')).toBeGreaterThan(card.indexOf('não sincronizou'));
+    expect(card).toContain('O servidor recusou este lançamento. | Tentar de novo | Descartar');
+  });
+
+  it('the card only stops promising sending for the items that actually failed', async () => {
+    const waiting = localCreate({ attempts: 1, errorKind: 'retryable', error: 'O servidor não respondeu corretamente. Tente novamente.', nextAttemptAt: new Date(Date.now() + 8000).toISOString() });
+    const siblingPayload = { description: 'Feira ficticia', amount: 40, transactionDate: `${localMonth()}-23`, category: 'FOOD' as const };
+    const sibling = localCreate({ id: 'local:2', payload: siblingPayload });
+    setOffline({ items: [waiting, sibling] });
+    const root = await renderScreen();
+    // Enquanto os itens só esperam a próxima tentativa automática, a fila ainda os vai enviar sozinha.
+    expect(pendenciasText(root)).toContain('Estes lançamentos serão enviados ao servidor em instantes.');
+
+    // Um deles esgota as tentativas: o cartão passa a dizer que não foi possível enviar 1 lançamento,
+    // sem prometer envio para esse item, e mantém o contador pelos dois que desenha.
+    const failed = localCreate({ id: 'local:2', payload: siblingPayload, status: 'failed', attempts: 4, errorKind: 'retryable', error: 'O servidor não respondeu corretamente. Tente novamente.' });
+    await act(async () => { setOffline({ items: [waiting, failed] }); await flushMicrotasks(); });
+    let card = pendenciasText(root);
+    expect(card).toContain('Pendências (2)');
+    expect(card).toContain('Não foi possível enviar 1 lançamento.');
+    expect(card).not.toContain('serão enviados');
+    expect(card).not.toContain('em instantes');
+    expect(card.split('O servidor não respondeu corretamente. Tente novamente.').length - 1).toBe(1);
+
+    // Sem rede com um item em falha também não se promete envio.
+    await act(async () => { setOffline({ online: false, offline: true }); await flushMicrotasks(); });
+    card = pendenciasText(root);
+    expect(card).toContain('Não foi possível enviar 1 lançamento.');
+    expect(card).not.toContain('serão enviados');
+    expect(card).not.toContain('quando a rede voltar');
+
+    // Descartado o que falhou, o que resta volta a ser só o que a fila vai reenviar: a frase honesta
+    // do estado volta a ser a de sem conexão (o offline real não mudou).
+    await act(async () => { setOffline({ items: [waiting] }); await flushMicrotasks(); });
+    card = pendenciasText(root);
+    expect(card).toContain('Pendências (1)');
+    expect(card).toContain('Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.');
+    expect(card).not.toContain('Não foi possível enviar');
   });
 
   it('offline behaves as before: the card is there at once, with Tentar de novo, Descartar and Resolver conflito when they apply', async () => {

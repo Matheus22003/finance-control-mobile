@@ -16,7 +16,7 @@ import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
 import { connectionState, evaluatePendingCard, type PendingCardEvaluation, type PendingCardState } from '@/core/offline/pendencias';
 import type { ConflictChoice, OfflineConflict, OfflineItem } from '@/core/offline/types';
-import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
+import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingCardSubtitle, pendingSubtitle, pendingTitle, sumExpenses, type FinanceRow } from '@/core/offline/view';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -513,7 +513,7 @@ export default function Finances() {
 {pendingVisible.length > 0 ? <View testID="pendencias">
       <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <Text style={[s.pendingHeading, { color: colors.text }]}>Pendências ({pendingVisible.length})</Text>
-        <Text style={[s.muted, { color: colors.textMuted }]}>{offline.offline ? 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.' : 'Estes lançamentos serão enviados ao servidor em instantes.'}</Text>
+        <Text style={[s.muted, { color: colors.textMuted }]}>{pendingCardSubtitle(pendingVisible, offline.offline)}</Text>
         {pendingVisible.map(item => { const failed = item.status === 'failed'; const conflicted = isConflictItem(item); return <View key={item.id} style={[s.pendingItem, { borderTopColor: colors.border }]}>
           <View style={s.pendingTop}><View style={{ flex: 1 }}><Text style={[s.name, { color: colors.text }]}>{pendingTitle(item)}</Text><Text style={[s.muted, { color: colors.textMuted }]}>{pendingSubtitle(item, money)}</Text></View><View style={[s.badge, { borderColor: failed ? colors.danger : colors.border, backgroundColor: failed ? colors.surfaceMuted : colors.primarySoft }]}><Text style={[s.badgeText, { color: failed ? colors.danger : colors.primary }]}>{conflicted ? 'conflito' : offlineStatusLabel[item.status]}</Text></View></View>
           {failed && item.error ? <Text style={[s.pendingError, { color: colors.danger }]}>{item.error}</Text> : null}

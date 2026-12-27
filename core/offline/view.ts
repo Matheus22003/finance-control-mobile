@@ -127,3 +127,18 @@ export function pendingSubtitle(item: OfflineItem, formatMoney: (amount: number)
 export function isConflictItem(item: OfflineItem): item is (OfflineUpdateItem | OfflineDeleteItem) & { conflict: OfflineConflict } {
   return item.op !== 'create' && item.errorKind === 'conflict' && Boolean(item.conflict);
 }
+
+/**
+ * U6-3t — frase única no topo do cartão de Pendências, para o conjunto que ele desenha. Só promete
+ * envio quando os itens ainda vão seguir sozinhos (em curso, na fila ou à espera da próxima
+ * tentativa automática). Um item `failed` (não sincronizou ou em conflito) já não é reenviado sem
+ * a pessoa decidir: a frase passa a dizer, de forma neutra, que não foi possível enviar, sem
+ * repetir o motivo que a linha já mostra nem prometer envio. O motivo e as acções (Tentar de novo,
+ * Descartar, Resolver conflito) estão na própria linha, visíveis no mesmo instante.
+ */
+export function pendingCardSubtitle(items: OfflineItem[], offline: boolean): string {
+  const failed = items.filter(item => item.status === 'failed').length;
+  if (failed > 0) return failed === 1 ? 'Não foi possível enviar 1 lançamento.' : `Não foi possível enviar ${failed} lançamentos.`;
+  if (offline) return 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.';
+  return 'Estes lançamentos serão enviados ao servidor em instantes.';
+}

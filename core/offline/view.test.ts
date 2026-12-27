@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingSubtitle, pendingTitle, sumExpenses } from './view';
+import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingCardSubtitle, pendingSubtitle, pendingTitle, sumExpenses } from './view';
 import type { OfflineCreateItem, OfflineDeleteItem, OfflineItem, OfflineUpdateItem } from './types';
 
 const serverExpense = { id: 'exp-1', description: 'Mercado ficticio', amount: 100, transactionDate: '2026-12-10', category: 'FOOD', updatedAt: '2026-12-10T08:00:00Z' };
@@ -204,6 +204,59 @@ describe('finance rows with offline items', () => {
       expect(rows[0]).toMatchObject({ id: 'exp-1', badge: { status: 'failed', label: 'não sincronizou' }, item: failedDelete });
       expect(rows[0]!.conflict).toBe(false);
       expect(sumExpenses(rows)).toBe(100);
+    });
+  });
+
+  describe('U6-3t: frase do topo do cartão de Pendências', () => {
+    const ONLINE_SENDING = 'Estes lançamentos serão enviados ao servidor em instantes.';
+    const OFFLINE_SENDING = 'Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.';
+    const failedCreate = (overrides: Partial<OfflineCreateItem> = {}) => createItem({ status: 'failed', attempts: 4, errorKind: 'retryable', error: 'O servidor não respondeu corretamente. Tente novamente.', ...overrides });
+    const failedDelete = deleteItem({ status: 'failed', attempts: 4, errorKind: 'retryable', error: 'O servidor não respondeu corretamente. Tente novamente.' });
+    const failedEdit: OfflineUpdateItem = {
+      op: 'update',
+      id: 'update:2',
+      resource: 'expense',
+      serverId: 'exp-1',
+      expectedUpdatedAt: '2026-12-10T10:00:00Z',
+      payload: { description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD' },
+      status: 'failed',
+      attempts: 4,
+      errorKind: 'conflict',
+      error: 'Este lançamento mudou em outro aparelho. Escolha qual versão manter.',
+      conflict: {
+        itemId: 'update:2',
+        local: { description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD' },
+        server: { description: 'Mercado do servidor', amount: 150, transactionDate: '2026-12-11', category: 'OTHER' },
+        serverUpdatedAt: '2026-12-24T12:00:00Z',
+      },
+      createdAt: '2026-12-24T10:00:00Z',
+    };
+
+    it('keeps the online promise while every visible item is still on its way', () => {
+      expect(pendingCardSubtitle([], false)).toBe(ONLINE_SENDING);
+      expect(pendingCardSubtitle([createItem()], false)).toBe(ONLINE_SENDING);
+      // Em espera da próxima tentativa automática: a fila ainda vai reenviar sozinha.
+      const waiting = createItem({ attempts: 1, error: 'O servidor não respondeu corretamente. Tente novamente.', errorKind: 'retryable', nextAttemptAt: '2026-12-26T12:00:10Z' });
+      expect(pendingCardSubtitle([waiting], false)).toBe(ONLINE_SENDING);
+      expect(pendingCardSubtitle([createItem(), createItem({ id: 'local:2' })], true)).toBe(OFFLINE_SENDING);
+    });
+
+    it('a failed item no longer promises sending and does not repeat the row error', () => {
+      for (const failed of [failedCreate(), failedDelete, failedEdit]) {
+        const phrase = pendingCardSubtitle([failed], false);
+        expect(phrase).toBe('Não foi possível enviar 1 lançamento.');
+        expect(phrase).not.toContain('instantes');
+        expect(phrase).not.toContain('serão enviados');
+        expect(phrase).not.toContain(failed.error!);
+        // E nem sequer offline: offline com falha também não pode prometer envio.
+        expect(pendingCardSubtitle([failed], true)).toBe(phrase);
+      }
+    });
+
+    it('counts only what cannot be sent, including when it shares the card with items still on their way', () => {
+      expect(pendingCardSubtitle([failedCreate(), failedCreate({ id: 'local:2' })], false)).toBe('Não foi possível enviar 2 lançamentos.');
+      expect(pendingCardSubtitle([createItem(), failedCreate(), failedDelete, createItem({ id: 'local:3' })], false)).toBe('Não foi possível enviar 2 lançamentos.');
+      expect(pendingCardSubtitle([createItem(), createItem({ id: 'local:3' })], false)).toBe(ONLINE_SENDING);
     });
   });
 });
