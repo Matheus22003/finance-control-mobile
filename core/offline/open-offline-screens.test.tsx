@@ -28,6 +28,8 @@ const testState = vi.hoisted(() => ({
   redirectTo: null as string | null,
   push: vi.fn(),
   back: vi.fn(),
+  replace: vi.fn(),
+  canGoBack: false,
 }));
 
 vi.mock('react-native', async () => {
@@ -63,7 +65,9 @@ vi.mock('expo-router', async () => {
       testState.redirectTo = href;
       return React.createElement('Redirect', { href });
     },
-    router: { push: testState.push, back: testState.back },
+    router: { push: testState.push, back: testState.back, replace: testState.replace, canGoBack: () => testState.canGoBack },
+    Link: ({ children, ...props }: { children?: ReactNode; [key: string]: unknown }) => React.createElement('Link', props, children),
+    Stack: { Screen: (props: { [key: string]: unknown }) => React.createElement('StackScreen', props) },
     useFocusEffect: () => undefined,
   };
 });
@@ -79,7 +83,9 @@ import { Text } from 'react-native';
 
 import { Screen } from '@/components/Screen';
 import { SafeAreaProvider, TEST_FRAME, ZERO_INSETS } from '@/core/ui/safe-area-test-double';
-import Settings, { OFFLINE_OPTION_LABEL, OFFLINE_RISK_TEXT } from '@/app/settings';
+import Settings, { OFFLINE_OPTION_LABEL, OFFLINE_RISK_TEXT, OFFLINE_SAVING_TEXT, SETTINGS_HOME_LABEL } from '@/app/settings';
+import NotFoundScreen, { NOT_FOUND_HOME_LABEL, NOT_FOUND_MESSAGE, NOT_FOUND_TITLE } from '@/app/+not-found';
+import { OPEN_OFFLINE_NO_DATA_MESSAGE } from '@/core/offline/local-data-context';
 
 const roots: Root[] = [];
 
@@ -126,6 +132,8 @@ beforeEach(() => {
   testState.redirectTo = null;
   testState.push.mockReset();
   testState.back.mockReset();
+  testState.replace.mockReset();
+  testState.canGoBack = false;
 });
 
 afterEach(async () => {
@@ -225,6 +233,139 @@ describe('item 14 — Configurações (O2/O3)', () => {
       await flush();
     });
     expect(testState.auth.renewSession).toHaveBeenCalledOnce();
+  });
+});
+
+describe('item 14 — B1: o ecrã de Configurações diz a verdade quando não deu para guardar os dados', () => {
+  it('B1: ao confirmar «Ligar», o ecrã mostra «Guardando os dados…» enquanto a promessa não resolve e só depois o interruptor fica aceso', async () => {
+    let finish!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    testState.auth = auth({ setOpenOffline: vi.fn(() => pending) });
+    const root = await render(<Settings />);
+    await act(async () => {
+      root.container.queryAll(instance => instance.type === 'Switch', { includeSelf: true })[0]!.props.onValueChange?.(true);
+      await flush();
+    });
+    await act(async () => {
+      pressables(root, 'Ligar')[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(testState.auth.setOpenOffline).toHaveBeenCalledWith(true);
+    // Enquanto os dados não estão guardados, o ecrã diz que está guardando e o interruptor continua desligado.
+    expect(getAllText(root)).toContain(OFFLINE_SAVING_TEXT);
+    expect(root.container.queryAll(instance => instance.type === 'Switch', { includeSelf: true })[0]!.props.value).toBe(false);
+    await act(async () => {
+      finish(true);
+      await flush();
+    });
+    expect(getAllText(root)).not.toContain(OFFLINE_SAVING_TEXT);
+    expect(getAllText(root)).not.toContain('Não deu para ligar agora');
+  });
+
+  it('B1: se ligar não conseguiu guardar dados (devolve false), o aviso diz a verdade e a opção continua desligada', async () => {
+    testState.auth = auth({ setOpenOffline: vi.fn(async () => false) });
+    const root = await render(<Settings />);
+    await act(async () => {
+      root.container.queryAll(instance => instance.type === 'Switch', { includeSelf: true })[0]!.props.onValueChange?.(true);
+      await flush();
+    });
+    await act(async () => {
+      pressables(root, 'Ligar')[0]!.props.onPress?.();
+      await flush();
+    });
+    const text = getAllText(root);
+    expect(text).toContain('Não deu para ligar agora');
+    expect(text).toContain(OPEN_OFFLINE_NO_DATA_MESSAGE);
+    expect(OPEN_OFFLINE_NO_DATA_MESSAGE).toContain('A opção continua desligada');
+    expect(root.container.queryAll(instance => instance.type === 'Switch', { includeSelf: true })[0]!.props.value).toBe(false);
+    expect(getAllText(root)).not.toContain(OFFLINE_SAVING_TEXT);
+  });
+
+  it('B1: se ligar lançar um erro, o mesmo aviso honesto aparece e o ecrã não fica preso em «guardando»', async () => {
+    testState.auth = auth({ setOpenOffline: vi.fn(async () => { throw new TypeError('Network request failed'); }) });
+    const root = await render(<Settings />);
+    await act(async () => {
+      root.container.queryAll(instance => instance.type === 'Switch', { includeSelf: true })[0]!.props.onValueChange?.(true);
+      await flush();
+    });
+    await act(async () => {
+      pressables(root, 'Ligar')[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(getAllText(root)).toContain(OPEN_OFFLINE_NO_DATA_MESSAGE);
+    expect(getAllText(root)).not.toContain(OFFLINE_SAVING_TEXT);
+  });
+});
+
+describe('item 14 — B3: saída garantida do ecrã de Configurações na sessão local', () => {
+  it('B3: na sessão local o ecrã oferece «Ir para o início» e o botão leva às abas (router.replace), mesmo sem histórico', async () => {
+    testState.auth = auth({ isLocalOnly: true, openOfflineEnabled: true, accessToken: 'local-session' });
+    testState.canGoBack = false;
+    const root = await render(<Settings />);
+    const home = pressables(root, SETTINGS_HOME_LABEL);
+    expect(home).toHaveLength(1);
+    await act(async () => {
+      home[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(testState.replace).toHaveBeenCalledWith('/');
+    expect(testState.back).not.toHaveBeenCalled();
+  });
+
+  it('B3: na sessão local sem histórico para voltar, «‹ Voltar» não fica sem efeito: também leva ao início', async () => {
+    testState.auth = auth({ isLocalOnly: true, openOfflineEnabled: true, accessToken: 'local-session' });
+    testState.canGoBack = false;
+    const root = await render(<Settings />);
+    await act(async () => {
+      pressables(root, 'Voltar')[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(testState.replace).toHaveBeenCalledWith('/');
+    expect(testState.back).not.toHaveBeenCalled();
+  });
+
+  it('B3: com histórico, «‹ Voltar» volta como sempre; e fora da sessão local não há botão extra de início', async () => {
+    const online = await render(<Settings />);
+    expect(getAllText(online)).not.toContain(SETTINGS_HOME_LABEL);
+    testState.canGoBack = true;
+    await act(async () => {
+      pressables(online, 'Voltar')[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(testState.back).toHaveBeenCalledOnce();
+    expect(testState.replace).not.toHaveBeenCalled();
+  });
+
+  it('B3: na sessão local, o botão de início garante a saída mesmo quando há histórico (não depende de voltar)', async () => {
+    testState.auth = auth({ isLocalOnly: true, openOfflineEnabled: true, accessToken: 'local-session' });
+    testState.canGoBack = true;
+    const root = await render(<Settings />);
+    await act(async () => {
+      pressables(root, SETTINGS_HOME_LABEL)[0]!.props.onPress?.();
+      await flush();
+    });
+    expect(testState.replace).toHaveBeenCalledWith('/');
+  });
+});
+
+describe('item 14 — B3: decisão escrita sobre +not-found', () => {
+  it('B3: +not-found não mostra dados da conta, está em português e tem sempre a saída para o início (link para /)', async () => {
+    const root = await render(<NotFoundScreen />);
+    const text = getAllText(root);
+    expect(text).toContain(NOT_FOUND_MESSAGE);
+    expect(text).toContain(NOT_FOUND_HOME_LABEL);
+    // Nada de dados guardados nem selo de desatualizado num ecrã que não mostra dados.
+    expect(text).not.toContain('Desatualizado');
+    const links = root.container.queryAll(instance => instance.type === 'Link', { includeSelf: true });
+    expect(links).toHaveLength(1);
+    expect(links[0]!.props.href).toBe('/');
+    expect(links[0]!.props.accessibilityLabel).toBe(NOT_FOUND_HOME_LABEL);
+    const stack = root.container.queryAll(instance => instance.type === 'StackScreen', { includeSelf: true });
+    expect(stack[0]!.props.options).toEqual({ title: NOT_FOUND_TITLE });
+    // A decisão está escrita no próprio ficheiro (não só no relato).
+    const source = await import('node:fs').then(fs => fs.readFileSync('app/+not-found.tsx', 'utf8'));
+    expect(source).toContain('decisão escrita sobre o +not-found');
+    expect(source).toContain('NÃO leva o selo');
   });
 });
 

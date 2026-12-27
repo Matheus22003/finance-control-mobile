@@ -4,10 +4,11 @@ import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, View } from 're
 
 import { Brand } from '@/components/Brand';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { NoticeDialog, useNoticeDialog } from '@/components/NoticeDialog';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useAuth } from '@/core/auth/auth-context';
-import { formatSyncedAt } from '@/core/offline/local-data-context';
+import { formatSyncedAt, OPEN_OFFLINE_NO_DATA_MESSAGE } from '@/core/offline/local-data-context';
 import { palette, radius } from '@/constants/Colors';
 
 /** Texto do risco visível na própria opção (O3): diz o que acontece, não uma advertência genérica. */
@@ -23,6 +24,10 @@ export const OFFLINE_OFF_STATUS = 'Desligada: sem internet, o app pede login com
 export const OFFLINE_CONFIRM_TITLE = 'Ligar «abrir sem internet»?';
 export const OFFLINE_CONFIRM_MESSAGE =
   'Com a opção ligada, quem tiver este aparelho desbloqueado vê os dados locais do app, mesmo sem saber a sua senha. Você pode desligar quando quiser; desligar apaga esses dados do aparelho.';
+/** B1: ligar guarda os dados desta conta neste aparelho antes de a opção valer. */
+export const OFFLINE_SAVING_TEXT = 'Guardando os dados desta conta neste aparelho…';
+/** B3: saída garantida do ecrã de Configurações quando não há histórico para voltar. */
+export const SETTINGS_HOME_LABEL = 'Ir para o início';
 
 /**
  * Item 14 — configurações da conta (atrás do guard de autenticação: sem sessão não abre).
@@ -34,6 +39,7 @@ export default function Settings() {
   const [busy, setBusy] = useState(false);
   const [confirmEnable, setConfirmEnable] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [notice, showNotice, closeNotice] = useNoticeDialog();
 
   if (isRestoring) return null;
   if (!accessToken || !user) return <Redirect href="/login" />;
@@ -56,10 +62,26 @@ export default function Settings() {
     setConfirmEnable(false);
     setBusy(true);
     try {
-      await setOpenOffline(true);
+      const enabled = await setOpenOffline(true);
+      // B1: sem dados guardados a opção não liga; o aviso diz a verdade (não finge que guardou).
+      if (enabled === false) showNotice('Não deu para ligar agora', OPEN_OFFLINE_NO_DATA_MESSAGE);
+    } catch {
+      showNotice('Não deu para ligar agora', OPEN_OFFLINE_NO_DATA_MESSAGE);
     } finally {
       setBusy(false);
     }
+  }
+
+  /**
+   * B3: na sessão local não há garantia de histórico (o app pode ter reaberto neste ecrã): só
+   * volta se houver para onde voltar; o botão «Ir para o início» abaixo é a saída sempre disponível.
+   */
+  function leave() {
+    if (typeof router.canGoBack === 'function' && router.canGoBack()) {
+      router.back();
+      return;
+    }
+    router.replace('/');
   }
 
   async function checkNow() {
@@ -77,13 +99,25 @@ export default function Settings() {
   return (
     <Screen>
       <Brand />
-      <Pressable accessibilityRole="button" accessibilityLabel="Voltar" onPress={() => router.back()} style={styles.back}>
+      <Pressable accessibilityRole="button" accessibilityLabel="Voltar" onPress={leave} style={styles.back}>
         <Text style={[styles.backText, { color: colors.primary }]}>‹ Voltar</Text>
       </Pressable>
       <View>
         <Text style={[styles.title, { color: colors.text }]}>Configurações</Text>
         <Text style={[styles.muted, { color: colors.textMuted }]}>Preferências desta conta neste aparelho.</Text>
       </View>
+
+      {isLocalOnly ? (
+        // B3: saída garantida na sessão local (aberta sem internet), mesmo sem histórico para voltar.
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={SETTINGS_HOME_LABEL}
+          onPress={() => router.replace('/')}
+          style={[styles.button, { borderColor: colors.primary, backgroundColor: colors.primary }]}
+        >
+          <Text style={[styles.primaryButtonText, { color: colors.onPrimary }]}>{SETTINGS_HOME_LABEL}</Text>
+        </Pressable>
+      ) : null}
 
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <Text style={[styles.section, { color: colors.text }]}>Sem internet</Text>
@@ -101,6 +135,9 @@ export default function Settings() {
         <Text style={[styles.state, { color: openOfflineEnabled ? colors.primary : colors.textMuted }]}>
           {openOfflineEnabled ? OFFLINE_ON_STATUS : OFFLINE_OFF_STATUS}
         </Text>
+        {busy && !openOfflineEnabled ? (
+          <Text accessibilityLiveRegion="polite" style={[styles.muted, { color: colors.textMuted }]}>{OFFLINE_SAVING_TEXT}</Text>
+        ) : null}
         {openOfflineEnabled && syncedLabel ? (
           <Text style={[styles.muted, { color: colors.textMuted }]}>{`Última sincronização: ${syncedLabel}`}</Text>
         ) : null}
@@ -129,6 +166,7 @@ export default function Settings() {
         ) : null}
       </View>
 
+      <NoticeDialog notice={notice} onClose={closeNotice} />
       <ConfirmDialog
         visible={confirmEnable}
         title={OFFLINE_CONFIRM_TITLE}
@@ -157,5 +195,6 @@ const styles = StyleSheet.create({
   riskText: { fontFamily: 'Inter_500Medium', fontSize: 13, lineHeight: 19 },
   button: { minHeight: 44, borderWidth: 1, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
   buttonText: { fontFamily: 'Inter_700Bold', fontSize: 14 },
+  primaryButtonText: { fontFamily: 'Inter_700Bold', fontSize: 14 },
   disabled: { opacity: 0.6 },
 });

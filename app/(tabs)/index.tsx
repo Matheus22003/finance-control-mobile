@@ -16,6 +16,7 @@ import { sendMobilePushTest } from '@/core/api/mobile-device-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { isPushTestEnabled } from '@/core/notifications/push-test-availability';
 import { useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
@@ -43,6 +44,8 @@ function AccountHome() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest, user, signOut } = useAuth();
   const offline = useOffline();
+  // B2 (item 14): na sessão local a notificação de teste (a pedido do servidor) precisa da rede; fica desligada com aviso honesto.
+  const localOnly = useLocalData().stale;
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -77,6 +80,11 @@ function AccountHome() {
   useScreenRefresh(load);
   const testPush = useCallback(async () => {
     if (!pushTestEnabled) return;
+    if (localOnly) {
+      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.
+      showNotice('Sem internet', needsNetworkNotice('enviar a notificação de teste'), 'info');
+      return;
+    }
 
     setSendingPush(true);
     try {
@@ -91,7 +99,7 @@ function AccountHome() {
     } finally {
       setSendingPush(false);
     }
-  }, [authorizedRequest, discreetNotice, pushTestEnabled, showNotice]);
+  }, [authorizedRequest, discreetNotice, localOnly, pushTestEnabled, showNotice]);
 
   return <Screen avoidKeyboard keyboardShouldPersistTaps="always" refreshControl={<RefreshControl refreshing={loading} onRefresh={() => { setLoading(true); void load(); }} tintColor={colors.primary} />}>
     <View style={styles.header}>
@@ -118,7 +126,7 @@ function AccountHome() {
       </View>
     </View>
     <View><Text style={[styles.greeting, { color: colors.text }]}>Olá, {user?.displayName.split(' ')[0] ?? 'você'}</Text><Text style={[styles.muted, { color: colors.textMuted }]}>Aqui está o resumo da sua vida financeira.</Text></View>
-    {dashboard ? <View style={[styles.balance, { backgroundColor: colors.primary }]}><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>Saldo disponível</Text><Text style={[styles.balanceValue, { color: colors.onPrimary }]}>{money(dashboard.balance)}</Text><View style={styles.summary}><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>↑ {money(dashboard.totalIncome)} receitas</Text><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>↓ {money(dashboard.totalExpenses)} despesas</Text></View></View> : loadError ? <View style={[styles.error, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[styles.errorText, { color: colors.text }]}>Não foi possível carregar o dashboard.</Text><Pressable onPress={() => { setLoading(true); void load(); }}><Text style={[styles.retry, { color: colors.primary }]}>Tentar novamente</Text></Pressable></View> : <View style={[styles.loading, { backgroundColor: colors.surface, borderColor: colors.border }]}><ActivityIndicator color={colors.primary} /></View>}
+    {dashboard ? <View style={[styles.balance, { backgroundColor: colors.primary }]}><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>Saldo disponível</Text><Text style={[styles.balanceValue, { color: colors.onPrimary }]}>{money(dashboard.balance)}</Text><View style={styles.summary}><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>↑ {money(dashboard.totalIncome)} receitas</Text><Text style={[styles.balanceLabel, { color: colors.onPrimary }]}>↓ {money(dashboard.totalExpenses)} despesas</Text></View></View> : loadError ? <View style={[styles.error, { backgroundColor: colors.surface, borderColor: colors.border }]}><Text style={[styles.errorText, { color: colors.text }]}>{localOnly ? 'Sem internet: o resumo não está guardado neste aparelho. Conecte-se para atualizar.' : 'Não foi possível carregar o dashboard.'}</Text><Pressable onPress={() => { setLoading(true); void load(); }}><Text style={[styles.retry, { color: colors.primary }]}>Tentar novamente</Text></Pressable></View> : <View style={[styles.loading, { backgroundColor: colors.surface, borderColor: colors.border }]}><ActivityIndicator color={colors.primary} /></View>}
     <Text style={[styles.section, { color: colors.text }]}>Ações rápidas</Text>
     <View style={styles.actions}>
       <Action label="Adicionar" symbol={actionSymbols.add} onPress={() => router.push('/create')} colors={colors} />
@@ -126,7 +134,7 @@ function AccountHome() {
     </View>
     <IntelligentAnalysis />
     {pushTestEnabled ? (
-      <Pressable disabled={sendingPush} onPress={() => void testPush()} style={[styles.pushTest, { borderColor: colors.border }]}>
+      <Pressable disabled={sendingPush || localOnly} accessibilityState={{ disabled: sendingPush || localOnly }} onPress={() => void testPush()} style={[styles.pushTest, { borderColor: colors.border }, localOnly && { opacity: .5 }]}>
         <Text style={{ color: colors.primary, fontFamily: 'Inter_700Bold' }}>
           {sendingPush ? 'Enviando Push…' : 'Enviar notificação de teste'}
         </Text>

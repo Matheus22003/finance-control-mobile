@@ -21,10 +21,14 @@ import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
 import { money } from '@/core/finance/money';
 import { useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
 const pageSize = 15;
+
+// B2: na sessão local (aberta sem internet) importar PDF precisa da rede; tudo fica desligado com aviso honesto.
+export const READ_ONLY_IMPORT_PDF_TEXT = 'Sem internet: importar PDF precisa da rede para isto.';
 const matchReasons = {
   SAME_DATE_AMOUNT_DESCRIPTION: 'Mesma data, valor e descrição',
   SAME_DATE_AND_AMOUNT: 'Mesma data e valor',
@@ -72,6 +76,10 @@ export default function ImportPdfScreen() {
   const { accessToken, isRestoring, authorizedRequest } = useAuth();
   const notifyRefresh = useNotifyRefreshHint();
   const offline = useOffline();
+  // B2: sessão local = dados guardados; importar PDF fica desligado.
+  const localOnly = useLocalData().stale;
+  const needsNetwork = offline.offline || localOnly;
+  const networkGuidance = (action: string) => (localOnly ? needsNetworkNotice(action) : offlineGuidance(action));
   const busyRef = useRef(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -110,8 +118,8 @@ export default function ImportPdfScreen() {
   }
 
   function pick() {
-    if (offline.offline) {
-      setError(offlineGuidance('importar um PDF'));
+    if (needsNetwork) {
+      setError(networkGuidance('importar um PDF'));
       return;
     }
     const typed = periodEnd.trim();
@@ -140,8 +148,8 @@ export default function ImportPdfScreen() {
 
   function checkDraft() {
     if (!draft) return;
-    if (offline.offline) {
-      setError(offlineGuidance('consultar a importação'));
+    if (needsNetwork) {
+      setError(networkGuidance('consultar a importação'));
       return;
     }
     void run('Consultando importação…', async () => {
@@ -152,8 +160,8 @@ export default function ImportPdfScreen() {
 
   function saveEdit() {
     if (!draft || !edit) return;
-    if (offline.offline) {
-      setError(offlineGuidance('recalcular os conflitos'));
+    if (needsNetwork) {
+      setError(networkGuidance('recalcular os conflitos'));
       return;
     }
     const parts = /^(\d+)(?:[,.](\d{1,2}))?$/.exec(edit.amount.trim());
@@ -180,8 +188,8 @@ export default function ImportPdfScreen() {
 
   function confirm(choices: ImportChoice[]) {
     if (!draft) return;
-    if (offline.offline) {
-      setError(offlineGuidance('confirmar a importação'));
+    if (needsNetwork) {
+      setError(networkGuidance('confirmar a importação'));
       return;
     }
     setPendingChoices(choices);
@@ -195,8 +203,8 @@ export default function ImportPdfScreen() {
     const choices = pendingChoices;
     setPendingChoices(null);
     if (!draft || !choices) return;
-    if (offline.offline) {
-      setError(offlineGuidance('confirmar a importação'));
+    if (needsNetwork) {
+      setError(networkGuidance('confirmar a importação'));
       return;
     }
     void run('Confirmando importação…', async () => {
@@ -219,7 +227,7 @@ export default function ImportPdfScreen() {
 
   function button(label: string, onPress: () => void, options: { disabled?: boolean; selected?: boolean; primary?: boolean; context?: string; offlineOk?: boolean } = {}) {
     // Sem servidor, tudo que fala com a API fica desligado; navegação e "Verificar conexão" continuam.
-    const offlineBlocked = offline.offline && !options.offlineOk;
+    const offlineBlocked = needsNetwork && !options.offlineOk;
     const disabled = Boolean(busy || options.disabled || offlineBlocked);
     return (
       <Pressable accessibilityRole="button" accessibilityLabel={options.context ? `${label}: ${options.context}` : label}
@@ -266,6 +274,7 @@ export default function ImportPdfScreen() {
       </View>}
       {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text}>{error}</Text>}
       {offline.offline && <OfflineNotice message="importar PDF" />}
+      {localOnly && <Text accessibilityRole="alert" style={text}>{READ_ONLY_IMPORT_PDF_TEXT}</Text>}
 
       {draft?.receipt ? (
         <View style={card}>

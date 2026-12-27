@@ -32,6 +32,7 @@ import {
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
 import { OfflineSubmitError, useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { isConflictItem } from '@/core/offline/view';
 import type { ConflictChoice, OfflineConflict } from '@/core/offline/types';
 import { palette, radius } from '@/constants/Colors';
@@ -42,12 +43,18 @@ const transactionTypes: Array<{ value: TransactionKind; label: string }> = [
   { value: 'income', label: 'Receita' },
 ];
 
+// B2: na sessão local (aberta sem internet) trocar o tipo do lançamento precisa da rede; fica desligado com aviso honesto.
+// Editar o mesmo tipo continua a passar pela fila offline de lançamentos.
+export const READ_ONLY_CONVERSION_TEXT = 'Sem internet: trocar o tipo do lançamento precisa da rede para isto.';
+
 export default function TransactionEdit() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { id, kind } = useLocalSearchParams<{ id: string; kind: TransactionKind }>();
   const sourceKind: TransactionKind = kind === 'expense' ? 'expense' : 'income';
   const { accessToken, isRestoring, authorizedRequest } = useAuth();
   const offline = useOffline();
+  // B2: sessão local = dados guardados; trocar despesa por receita (ou o contrário) fica desligado.
+  const localOnly = useLocalData().stale;
   const queuedItem = offline.items.find(item => (item.op === 'create' ? item.id === id : item.serverId === id));
   const queuedId = queuedItem?.id;
   const localItem = queuedItem && queuedItem.op === 'create' ? queuedItem : null;
@@ -69,8 +76,9 @@ export default function TransactionEdit() {
   const announcedConflict = useRef<string | null>(null);
   const [notice, showNotice, closeNotice] = useNoticeDialog();
   const discreetNotice = useDiscreetNotice();
-  // Trocar o tipo depende do servidor: sem conexão o aviso fica no próprio cartão OfflineNotice, sem pop-up.
-  const [offlineAction, blockOffline] = useOfflineGate(!offline.online);
+  // Trocar o tipo depende do servidor: sem conexão (ou na sessão local) o aviso fica no próprio cartão OfflineNotice, sem pop-up.
+  const [offlineAction, blockOffline] = useOfflineGate(!offline.online || localOnly);
+  const conversionBlocked = !offline.online || localOnly;
 
   function touchDescription(value: string) { dirty.current = true; setDescription(value); }
   function touchAmount(value: string) { dirty.current = true; setAmount(value); }
@@ -223,6 +231,11 @@ export default function TransactionEdit() {
         router.back();
       } else {
         // Trocar despesa por receita (ou o contrário) depende do servidor e fica fora do modo offline.
+        if (localOnly) {
+          // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.
+          showNotice('Sem internet', needsNetworkNotice('trocar o tipo do lançamento'), 'info');
+          return;
+        }
         if (!offline.online) {
           blockOffline('alterar o tipo do lançamento');
           return;
@@ -284,8 +297,8 @@ export default function TransactionEdit() {
                   key={option.value}
                   accessibilityRole="button"
                   accessibilityLabel={option.label}
-                  accessibilityState={{ selected, disabled: saving }}
-                  disabled={saving}
+                  accessibilityState={{ selected, disabled: saving || (conversionBlocked && !selected) }}
+                  disabled={saving || (conversionBlocked && !selected)}
                   onPress={() => setTargetKind(option.value)}
                   style={[
                     styles.typeOption,
@@ -344,6 +357,7 @@ export default function TransactionEdit() {
           ) : null}
 
           {offlineAction ? <OfflineNotice message={offlineAction} /> : null}
+          {localOnly ? <Text style={[styles.label, { color: colors.warning }]}>{READ_ONLY_CONVERSION_TEXT}</Text> : null}
 
           <Pressable
             accessibilityRole="button"

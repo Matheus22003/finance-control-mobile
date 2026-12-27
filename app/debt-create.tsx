@@ -10,6 +10,7 @@ import { createDebt, getPeople, type Person } from '@/core/api/debts-api';
 import { getGroups, type Group } from '@/core/api/social-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { formatCents, isValidSplit, parseAmountToCents, remainingCents, type Share } from '@/core/finance/split';
 import { categoryLabel } from '@/core/finance/labels';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
@@ -17,12 +18,19 @@ import { palette, radius } from '@/constants/Colors';
 
 const categories = ['FOOD', 'RENT', 'TRANSPORT', 'TRAVEL', 'LOAN', 'OTHER'];
 
+// B2: na sessão local (aberta sem internet) criar dívida precisa da rede; o formulário fica desligado com aviso honesto.
+export const READ_ONLY_DEBT_CREATE_TEXT = 'Sem internet: criar dívida precisa da rede para isto. Conecte-se e tente novamente.';
+
 export default function DebtCreate() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { authorizedRequest } = useAuth();
   const offline = useOffline();
   const offlineRef = useRef(offline.offline);
   offlineRef.current = offline.offline;
+  // B2: sessão local = dados guardados; criar dívida fica desligado.
+  const localOnly = useLocalData().stale;
+  const localOnlyRef = useRef(localOnly);
+  localOnlyRef.current = localOnly;
   const [people, setPeople] = useState<Person[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState<string | null>(null);
@@ -40,8 +48,8 @@ export default function DebtCreate() {
 
   const load = useCallback(async (force = false) => {
     const requestId = ++loadRequestId.current;
-    if (!force && offlineRef.current) {
-      // Criar dívida precisa de internet: sem conexão a tela só mostra o aviso.
+    if (!force && (offlineRef.current || localOnlyRef.current)) {
+      // Criar dívida precisa de internet: sem conexão (ou na sessão local) a tela só mostra o aviso.
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
       return;
     }
@@ -112,6 +120,11 @@ export default function DebtCreate() {
   }
 
   async function save() {
+    if (localOnly) {
+      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.
+      showNotice('Sem internet', needsNetworkNotice('criar dívida'), 'info');
+      return;
+    }
     if (offline.offline) {
       blockOffline('criar uma dívida');
       return;
@@ -146,7 +159,12 @@ export default function DebtCreate() {
       </Pressable>
       <Text style={[s.title, { color: colors.text }]}>Nova dívida</Text>
 
-      {offline.offline ? <OfflineNotice message={offlineAction ?? 'criar uma dívida'} onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : (
+      {localOnly ? (
+        <View style={[s.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <Text style={[s.label, { color: colors.text }]}>Criar dívida precisa da rede</Text>
+          <Text style={[s.hint, { color: colors.textMuted }]}>{READ_ONLY_DEBT_CREATE_TEXT}</Text>
+        </View>
+      ) : offline.offline ? <OfflineNotice message={offlineAction ?? 'criar uma dívida'} onRetry={retry} /> : loading ? <ActivityIndicator color={colors.primary} /> : (
         <View style={[s.sheet, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Field label="Descrição" value={description} onChangeText={setDescription} placeholder="Ex.: Jantar de sexta" colors={colors} />
           <Field label="Valor total" value={totalInput} onChangeText={changeTotal} keyboardType="decimal-pad" placeholder="0,00" colors={colors} />

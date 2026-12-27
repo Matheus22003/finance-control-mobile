@@ -23,7 +23,7 @@ const mem = vi.hoisted(() => ({
   directories: new Set<string>(),
   installationId: 'inst-1',
   sessions: new Map<string, Record<string, unknown>>(),
-  http: { calls: [] as string[] },
+  http: { calls: [] as string[], status: 200 },
 }));
 
 const USER_A = { id: 'user-a', email: 'a@example.invalid', displayName: 'Pessoa A' };
@@ -94,7 +94,7 @@ vi.mock('react-native', async () => {
 vi.mock('@/core/auth/mobile-auth-api', () => authServer);
 
 import { AuthProvider, LOCAL_SESSION_TOKEN, useAuth } from '@/core/auth/auth-context';
-import { useLocalData, type LocalDataState } from './local-data-context';
+import { staleBadgeLabel, useLocalData, type LocalDataState } from './local-data-context';
 import { readOpenOfflineOption } from './open-offline-option';
 import { createReadCache } from './read-cache';
 import { createReportCache } from './report-cache';
@@ -155,11 +155,38 @@ function seedRead(userId: string, path: string, body: unknown, savedAt = '2026-1
   mem.files.set(`/documentos/offline-read/${key}`, JSON.stringify(snapshotData));
 }
 
+/**
+ * Rede dublada das leituras das abas (B1: ligar a opção relê dashboard, lançamentos, orçamento,
+ * metas, recorrências, projeção, relatório, dívidas, amigos e grupos). `mem.http.status` diferente
+ * de 200 faz o servidor recusar; `mem.http.calls` regista os caminhos pedidos.
+ */
+const defaultFetch = vi.fn(async (url: unknown) => {
+  const path = String(url).replace(/^https?:\/\/[^/]+/, '');
+  mem.http.calls.push(path);
+  if (mem.http.status !== 200) return Response.json({ title: 'erro' }, { status: mem.http.status });
+  if (path === '/api/v1/dashboard') return Response.json({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+  if (path.startsWith('/api/v1/finance/incomes')) return Response.json([]);
+  if (path.startsWith('/api/v1/finance/expenses?')) return Response.json([]);
+  if (path.startsWith('/api/v1/finance/budgets')) return Response.json({ referenceMonth: '2026-12', totalPlanned: 0, totalSpent: 0, totalRemaining: 0, categories: [] });
+  if (path === '/api/v1/finance/goals') return Response.json([]);
+  if (path === '/api/v1/finance/recurring-transactions') return Response.json([]);
+  if (path === '/api/v1/finance/projections/cash-flow') return Response.json({ referenceDate: '2026-12-27', months: 0, currentRecordedBalance: 0, totalProjectedIncome: 0, totalProjectedExpenses: 0, projectedCumulativeBalance: 0, items: [] });
+  if (path.startsWith('/api/v1/reports/overview')) return Response.json({ fromMonth: '2026-07', toMonth: '2026-12', monthCount: 6, generatedAt: '2026-12-27T09:00:00Z', finance: { totalIncome: 0, totalExpenses: 0, balance: 0, savingsRatePercentage: 0, incomeCount: 0, expenseCount: 0, expenseByCategory: [], monthlyEvolution: [] }, highlights: [], debts: { totalOwed: 0, totalToReceive: 0, openCount: 0 }, bestMonth: null, worstMonth: null });
+  if (path === '/api/v1/debts/summary') return Response.json({ totalOwed: 0, totalToReceive: 0, openDebtsCount: 0 });
+  if (path === '/api/v1/debts') return Response.json([]);
+  if (path === '/api/v1/debts/payments/pending-confirmation') return Response.json([]);
+  if (path === '/api/v1/friends' || path === '/api/v1/groups') return Response.json([]);
+  return Response.json({});
+});
+
 beforeEach(() => {
   mem.secure.clear();
   mem.files.clear();
   mem.directories.clear();
   mem.http.calls.length = 0;
+  mem.http.status = 200;
+  defaultFetch.mockClear();
+  vi.stubGlobal('fetch', defaultFetch);
   authServer.mobileLogin.mockReset();
   authServer.mobileRefresh.mockReset();
   authServer.mobileLogout.mockReset();
@@ -190,15 +217,18 @@ describe('item 14 — O1/O2: padrão desligado, e a opção só existe com sess�
     await close(root);
   });
 
-  it('O2: sem sessão, setOpenOffline(true) não liga a opção nem grava nada', async () => {
+  it('O2: sem sessão, setOpenOffline(true) exercitado diretamente não liga a opção, não grava nada e devolve false', async () => {
     const root = await mount();
     expect(snapshot!.accessToken).toBeNull();
+    let result: boolean | undefined = true;
     await act(async () => {
-      await snapshot!.setOpenOffline(true);
+      result = await snapshot!.setOpenOffline(true);
       await flush();
     });
+    expect(result).toBe(false);
     expect(snapshot!.openOfflineEnabled).toBe(false);
     expect(storedOption()).toBeNull();
+    expect(mem.http.calls).toHaveLength(0);
     await close(root);
   });
 
@@ -406,6 +436,7 @@ describe('item 14 — C2/C5: opção ligada e sessão válida abre com dados loc
   it('C5: uma renovação que falha por rede mantém a sessão local; a que é aceite sai', async () => {
     mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
     mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/dashboard', { balance: 120 }, '2026-12-27T09:12:00.000Z');
     authServer.mobileRefresh
       .mockRejectedValueOnce(new TypeError('Network request failed'))
       .mockRejectedValueOnce(new TypeError('Network request failed'));
@@ -449,6 +480,7 @@ describe('item 14 — C3: sessão revogada (401) nunca abre com dados locais', (
   it('C3: 401 numa renovação durante a sessão local termina a sessão e não mantém os dados', async () => {
     mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
     mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/dashboard', { balance: 120 }, '2026-12-27T09:12:00.000Z');
     authServer.mobileRefresh
       .mockRejectedValueOnce(new TypeError('Network request failed'))
       .mockRejectedValueOnce(new ApiError('Invalid refresh token.', 401));
@@ -474,6 +506,7 @@ describe('item 14 — C3: sessão revogada (401) nunca abre com dados locais', (
       mem.files.clear();
       mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
       mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+      seedRead('user-a', '/api/v1/dashboard', { balance: 120 }, '2026-12-27T09:12:00.000Z');
       authServer.mobileRefresh.mockReset();
       authServer.mobileRefresh.mockRejectedValueOnce(failure);
       const root = await mount();
@@ -508,6 +541,7 @@ describe('item 14 — C4: sincronizar quando a rede volta, sem duplicar nem perd
   it('C4: na sessão local, um lançamento novo fica na fila pendente (sem rede) e drena quando a sessão é renovada', async () => {
     mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
     mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/dashboard', { balance: 120 }, '2026-12-27T09:12:00.000Z');
     authServer.mobileRefresh
       .mockRejectedValueOnce(new TypeError('Network request failed'))
       .mockResolvedValueOnce(session(USER_A, 'access-a-2'));
@@ -548,14 +582,18 @@ describe('item 14 — C6: os dados locais são por conta', () => {
     authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
 
     const root = await mount();
-    expect(snapshot!.isLocalOnly).toBe(true);
-    expect(snapshot!.user).toEqual(USER_B);
-    // A hora do selo de B é a dela (nenhuma): o retrato de A não foi carregado para a sessão de B.
+    // B1: B não tem nenhum dado guardado (o retrato é de A). Uma sessão local vazia não abre:
+    // fica o login, sem selo sem hora e sem nada de A. O registo de B é apagado.
+    expect(snapshot!.isLocalOnly).toBe(false);
+    expect(snapshot!.accessToken).toBeNull();
+    expect(snapshot!.user).toBeNull();
     expect(snapshot!.lastSyncedAt).toBeNull();
-    const { request, OfflineReadError } = await import('@/core/api/request');
-    // A cache de A não é servida à sessão de B: nada do saldo de A aparece.
-    await expect(request('/api/v1/dashboard', {}, snapshot!.accessToken)).rejects.toBeInstanceOf(OfflineReadError);
-    // E o retrato de A continua onde estava, intacto.
+    expect(storedOption()).toBeNull();
+    expect(mem.secure.get(REFRESH_KEY)).toBe('refresh-user-b-0');
+    // A cache de A não é servida a ninguém: B não tem retrato próprio e a sessão não é local.
+    expect(await createReadCache().load('user-b')).toBeNull();
+    expect(snapshot!.isLocalOnly).toBe(false);
+    // E o retrato de A continua onde estava, intacto (a limpeza só tocou no que era de B).
     expect((await createReadCache().load('user-a'))?.entries['/api/v1/dashboard']?.body).toEqual({ balance: 10 });
     await close(root);
   });
@@ -581,37 +619,37 @@ describe('item 14 — C2/C5: leituras guardadas só com a opção ligada; o selo
   it('com a opção ligada, um GET autenticado alimenta a cache e atualiza a hora do selo; o selo só aparece quando a sessão é local', async () => {
     mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
     authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
-    const fetchMock = vi.fn(async () => Response.json({ balance: 120, totalIncome: 200, totalExpenses: 80 }));
-    vi.stubGlobal('fetch', fetchMock);
-    try {
-      const root = await mount();
-      expect(localData!.stale).toBe(false);
-      // Sessão de verdade: o selo não aparece mesmo com a opção ligada.
-      await act(async () => {
-        await snapshot!.setOpenOffline(true);
-        await flush();
-      });
-      const { request } = await import('@/core/api/request');
-      const before = Date.now();
-      await act(async () => {
-        await request('/api/v1/dashboard', {}, snapshot!.accessToken!);
-        await flush();
-      });
-      expect(fetchMock).toHaveBeenCalledOnce();
-      expect(localData!.stale).toBe(false);
-      expect(localData!.lastSyncedAt).not.toBeNull();
-      expect(Date.parse(localData!.lastSyncedAt!)).toBeGreaterThanOrEqual(before);
-      // O retrato está no disco desta conta (persistência depois da janela de coalescência).
-      await act(async () => {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      });
-      const stored = await createReadCache().load('user-a');
-      expect(stored?.entries['/api/v1/dashboard']?.body).toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
-      expect(stored?.savedAt).not.toBeNull();
-      await close(root);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const root = await mount();
+    expect(localData!.stale).toBe(false);
+    // Sessão de verdade: o selo não aparece mesmo com a opção ligada.
+    await act(async () => {
+      await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    // B1: ligar já releu as leituras das abas e guardou-as (a promessa só valeu depois disso).
+    expect(mem.http.calls).toContain('/api/v1/dashboard');
+    const callsAfterEnable = mem.http.calls.length;
+    const syncedAfterEnable = snapshot!.lastSyncedAt;
+    expect(syncedAfterEnable).not.toBeNull();
+
+    const { request } = await import('@/core/api/request');
+    const before = Date.now();
+    await act(async () => {
+      await request('/api/v1/dashboard', {}, snapshot!.accessToken!);
+      await flush();
+    });
+    // O GET autenticado seguinte saiu para a rede (uma vez) e atualizou a hora do selo.
+    expect(mem.http.calls.length).toBe(callsAfterEnable + 1);
+    expect(mem.http.calls[mem.http.calls.length - 1]).toBe('/api/v1/dashboard');
+    expect(localData!.stale).toBe(false);
+    expect(localData!.lastSyncedAt).not.toBeNull();
+    expect(Date.parse(localData!.lastSyncedAt!)).toBeGreaterThanOrEqual(before);
+    // O retrato está no disco desta conta (gravado assim que a leitura chega, sem janela de espera).
+    const stored = await createReadCache().load('user-a');
+    expect(stored?.entries['/api/v1/dashboard']?.body).toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+    expect(stored?.savedAt).toBe(localData!.lastSyncedAt);
+    await close(root);
   });
 
   it('com a opção desligada, nada é guardado: o record não grava e o ficheiro não nasce', async () => {
@@ -660,6 +698,165 @@ describe('item 14 — C2/C5: leituras guardadas só com a opção ligada; o selo
     });
     expect(localData!.stale).toBe(false);
     expect(snapshot!.isLocalOnly).toBe(false);
+    await close(root);
+  });
+});
+
+describe('item 14 — B1: ligar a opção guarda dados antes de valer; reabrir sem rede logo depois mostra dados com hora', () => {
+  it('B1: ligar → reabrir sem rede imediatamente → abre com os dados guardados e o selo com a hora (sem seedRead)', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    // 1. Abre com a opção desligada: as abas lêem, mas nada é guardado.
+    const first = await mount();
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    const { request, OfflineReadError } = await import('@/core/api/request');
+    await act(async () => {
+      await request('/api/v1/dashboard', {}, snapshot!.accessToken!);
+      await flush();
+    });
+    expect(mem.files.has('/documentos/offline-read/cache-user-a.json')).toBe(false);
+
+    // 2. Vai a Configurações e liga. A promessa só resolve quando os dados já estão no disco.
+    let enabled: boolean | undefined;
+    await act(async () => {
+      enabled = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(enabled).toBe(true);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    const syncedAt = snapshot!.lastSyncedAt;
+    expect(syncedAt).not.toBeNull();
+    const storedAfterEnable = await createReadCache().load('user-a');
+    expect(storedAfterEnable?.savedAt).toBe(syncedAt);
+    // As leituras canônicas das abas foram feitas agora e guardadas: dashboard, lançamentos, orçamento, metas, recorrências, projeção, relatório, dívidas, amigos, grupos.
+    for (const path of ['/api/v1/dashboard', '/api/v1/finance/goals', '/api/v1/finance/recurring-transactions', '/api/v1/finance/projections/cash-flow', '/api/v1/debts', '/api/v1/friends', '/api/v1/groups']) {
+      expect(Object.prototype.hasOwnProperty.call(storedAfterEnable!.entries, path), path).toBe(true);
+    }
+    expect(Object.keys(storedAfterEnable!.entries).some(path => path.startsWith('/api/v1/finance/incomes?'))).toBe(true);
+    expect(Object.keys(storedAfterEnable!.entries).some(path => path.startsWith('/api/v1/reports/overview?'))).toBe(true);
+    expect(storedAfterEnable!.entries['/api/v1/dashboard']?.body).toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+
+    // 3. Fecha o app logo a seguir (nenhuma outra leitura de ecrã acontece) e reabre sem rede.
+    await close(first);
+    mem.http.calls.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Network request failed'); }));
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const reopened = await mount();
+    expect(snapshot!.isLocalOnly).toBe(true);
+    expect(snapshot!.accessToken).toBe(LOCAL_SESSION_TOKEN);
+    expect(localData!.stale).toBe(true);
+    // O selo tem hora: é a hora em que os dados foram guardados ao ligar, e não um «Offline» sem data.
+    expect(localData!.lastSyncedAt).toBe(syncedAt);
+    expect(staleBadgeLabel(localData!.lastSyncedAt)).toMatch(/^Desatualizado desde \d{2}\/\d{2}\/\d{4} às \d{2}:\d{2}$/);
+    expect(staleBadgeLabel(localData!.lastSyncedAt)).not.toBe('Desatualizado');
+    // Abre com dados: as leituras que as abas pedem vêm da cache; nada sai para a rede.
+    await expect(request('/api/v1/dashboard', {}, snapshot!.accessToken!)).resolves.toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+    await expect(request('/api/v1/finance/goals', {}, snapshot!.accessToken!)).resolves.toEqual([]);
+    await expect(request('/api/v1/finance/budgets?month=' + new Date().toISOString().slice(0, 7), {}, snapshot!.accessToken!)).resolves.toMatchObject({ totalPlanned: 0 });
+    expect(fetch).not.toHaveBeenCalled();
+    await close(reopened);
+  });
+
+  it('B1: sem resposta do servidor ao ligar, nada é guardado: a opção não liga, não deixa rasto e devolve false', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    // A rede cai no instante em que a pessoa confirma «Ligar».
+    mem.http.status = 503;
+    let enabled: boolean | undefined = true;
+    await act(async () => {
+      enabled = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(enabled).toBe(false);
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(snapshot!.lastSyncedAt).toBeNull();
+    expect(storedOption()).toBeNull();
+    expect(mem.files.has('/documentos/offline-read/cache-user-a.json')).toBe(false);
+    await close(first);
+  });
+
+  it('B1: a opção só vale depois de a promessa resolver: antes disso o interruptor não pode dizer «ligada»', async () => {
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockResolvedValueOnce(session(USER_A, 'access-a-1'));
+    const first = await mount();
+    const pending = snapshot!.setOpenOffline(true);
+    // Ainda não resolveu (as leituras correm): o estado publicado continua desligado.
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    let enabled: boolean | undefined;
+    await act(async () => {
+      enabled = await pending;
+      await flush();
+    });
+    expect(enabled).toBe(true);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    expect(await createReadCache().load('user-a')).not.toBeNull();
+    await close(first);
+  });
+});
+
+describe('item 14 — M2b: setOpenOffline(true) exercitado diretamente na sessão local não liga nem esvazia nada', () => {
+  it('M2b: na sessão local (aberta sem rede), chamar setOpenOffline(true) diretamente devolve false e não toca na opção nem nos dados guardados', async () => {
+    mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    seedRead('user-a', '/api/v1/dashboard', { balance: 120, totalIncome: 200, totalExpenses: 80 }, '2026-12-27T09:12:00.000Z');
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const root = await mount();
+    expect(snapshot!.isLocalOnly).toBe(true);
+    expect(snapshot!.accessToken).toBe(LOCAL_SESSION_TOKEN);
+    expect(localData!.stale).toBe(true);
+    const optionBefore = mem.secure.get(OPTION_KEY);
+    const cacheBefore = mem.files.get('/documentos/offline-read/cache-user-a.json');
+    mem.http.calls.length = 0;
+
+    // A defesa em profundidade de O2: a sessão local é só de leitura; não é caminho para (re)ligar nada.
+    let result: boolean | undefined = true;
+    await act(async () => {
+      result = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+
+    expect(result).toBe(false);
+    expect(snapshot!.isLocalOnly).toBe(true);
+    expect(snapshot!.accessToken).toBe(LOCAL_SESSION_TOKEN);
+    expect(snapshot!.openOfflineEnabled).toBe(true);
+    expect(localData!.stale).toBe(true);
+    expect(localData!.lastSyncedAt).toBe('2026-12-27T09:12:00.000Z');
+    expect(mem.secure.get(OPTION_KEY)).toBe(optionBefore);
+    expect(mem.files.get('/documentos/offline-read/cache-user-a.json')).toBe(cacheBefore);
+    expect(mem.secure.get(REFRESH_KEY)).toBe('refresh-user-a-0');
+    // Não saiu pedido nenhum para a rede: nem releitura, nem refresh.
+    expect(mem.http.calls).toHaveLength(0);
+    expect(authServer.mobileRefresh).toHaveBeenCalledTimes(1);
+    // E a leitura guardada continua a responder na sessão local.
+    const { request } = await import('@/core/api/request');
+    await expect(request('/api/v1/dashboard', {}, snapshot!.accessToken!)).resolves.toEqual({ balance: 120, totalIncome: 200, totalExpenses: 80 });
+    await close(root);
+  });
+
+  it('B1: opção ligada sem nenhum dado guardado não abre sessão local vazia (pede login); e setOpenOffline(true) sem sessão também não liga nada', async () => {
+    mem.secure.set(OPTION_KEY, JSON.stringify({ version: 1, userId: 'user-a', enabled: true, user: USER_A }));
+    mem.secure.set(REFRESH_KEY, 'refresh-user-a-0');
+    authServer.mobileRefresh.mockRejectedValue(new TypeError('Network request failed'));
+    const root = await mount();
+    // Sem dados guardados desta conta (o app pode ter sido fechado no meio da gravação ao ligar):
+    // não há sessão local vazia nem selo «Desatualizado» sem hora. Fica o login e o registo sai.
+    expect(snapshot!.isLocalOnly).toBe(false);
+    expect(snapshot!.accessToken).toBeNull();
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(localData!.stale).toBe(false);
+    expect(storedOption()).toBeNull();
+    expect(mem.secure.get(REFRESH_KEY)).toBe('refresh-user-a-0');
+
+    let result: boolean | undefined = true;
+    await act(async () => {
+      result = await snapshot!.setOpenOffline(true);
+      await flush();
+    });
+    expect(result).toBe(false);
+    expect(snapshot!.openOfflineEnabled).toBe(false);
+    expect(storedOption()).toBeNull();
+    expect(authServer.mobileRefresh).toHaveBeenCalledTimes(1);
     await close(root);
   });
 });

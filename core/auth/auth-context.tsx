@@ -9,6 +9,7 @@ import { clearOpenOfflineOption, readOpenOfflineOption, writeOpenOfflineOption, 
 import { createReadCache, emptyReadSnapshot, type ReadCache, type ReadCacheSnapshot } from '@/core/offline/read-cache';
 import { setReadGateway, type ReadGateway } from '@/core/offline/read-gateway';
 import { createReportCache, type ReportCache } from '@/core/offline/report-cache';
+import { warmLocalData } from '@/core/offline/warm-local-data';
 import { mobileLogin, mobileLogout, mobileRefresh } from './mobile-auth-api';
 import { clearRefreshToken, getInstallationId, getRefreshToken, replaceRefreshToken } from './secure-session';
 import { applySessionResponse, clearSession, createInitialSessionState } from './session-state';
@@ -28,8 +29,6 @@ export const LOCAL_REFRESH_RETRY_MS = 10_000;
 /** Leituras guardadas (por caminho) antes de descartar as mais antigas. */
 export const MAX_CACHED_READS = 200;
 
-const SNAPSHOT_PERSIST_COALESCE_MS = 400;
-
 type AuthContextValue = SessionState & {
   isRestoring: boolean;
   /** Item 14: opção «abrir sem internet» ligada para a conta atual (padrão desligado). */
@@ -38,8 +37,12 @@ type AuthContextValue = SessionState & {
   isLocalOnly: boolean;
   /** Hora ISO da última leitura bem-sucedida do servidor (é o que o selo mostra). */
   lastSyncedAt: string | null;
-  /** Liga ou desliga a opção; só vale com sessão de verdade e desligar apaga os dados locais de leitura. */
-  setOpenOffline(enabled: boolean): Promise<void>;
+  /**
+   * Liga ou desliga a opção; só vale com sessão de verdade e desligar apaga os dados locais de leitura.
+   * B1: ligar só resolve depois de os dados da conta estarem guardados; sem eles, recusa e não liga.
+   * Devolve `true` quando a operação valeu (ligou com dados guardados, ou desligou).
+   */
+  setOpenOffline(enabled: boolean): Promise<boolean>;
   /** Tenta renovar a sessão agora (sai da sessão local quando a rede voltou). */
   renewSession(): Promise<boolean>;
   signIn(email: string, password: string): Promise<void>;
@@ -94,7 +97,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const cacheRef = useRef<ReadCache | null>(null);
   const reportCacheRef = useRef<ReportCache | null>(null);
   const snapshotRef = useRef<ReadCacheSnapshot>(emptyReadSnapshot(''));
-  const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Escritas do retrato em série (uma de cada vez) e geração: desligar/sair/trocar de conta sobe a
+  // geração, e uma escrita que ainda esperava na fila desiste em vez de recriar o ficheiro apagado.
+  const persistChain = useRef<Promise<void>>(Promise.resolve());
+  const generationRef = useRef(0);
+  // Último erro de renovação: o ligar da opção usa-o para distinguir «o servidor recusou a
+  // sessão» (C3: a renovação forçada pela releitura limpou tudo) de «não deu para ler agora».
+  const lastSessionErrorRef = useRef<unknown>(null);
 
   const cache = useCallback((): ReadCache => {
     if (!cacheRef.current) cacheRef.current = createReadCache();
@@ -106,36 +115,37 @@ export function AuthProvider({ children }: PropsWithChildren) {
     return reportCacheRef.current;
   }, []);
 
-  const persistSnapshot = useCallback(async () => {
+  /**
+   * Grava o retrato em disco já, em série. B1: sem janela de coalescência — cada leitura guardada
+   * fica no ficheiro assim que chega, e `setOpenOffline(true)` só resolve depois desta escrita.
+   */
+  const persistSnapshot = useCallback((): Promise<void> => {
     const snapshot = snapshotRef.current;
-    if (!snapshot.userId || !enabledRef.current) return;
-    try {
-      await cache().save(snapshot.userId, snapshot);
-    } catch {
-      // Sem disco: o retrato continua valendo em memória enquanto o app estiver aberto.
-    }
+    const userId = snapshot.userId;
+    if (!userId || !enabledRef.current) return Promise.resolve();
+    const generation = generationRef.current;
+    persistChain.current = persistChain.current.then(async () => {
+      if (generationRef.current !== generation || !enabledRef.current) return;
+      try {
+        await cache().save(userId, snapshot);
+      } catch {
+        // Sem disco: o retrato continua valendo em memória enquanto o app estiver aberto.
+      }
+    });
+    return persistChain.current;
   }, [cache]);
-
-  const schedulePersist = useCallback(() => {
-    if (persistTimer.current) return;
-    persistTimer.current = setTimeout(() => {
-      persistTimer.current = null;
-      void persistSnapshot();
-    }, SNAPSHOT_PERSIST_COALESCE_MS);
-    (persistTimer.current as unknown as { unref?: () => void })?.unref?.();
-  }, [persistSnapshot]);
 
   /**
    * Apaga a opção e todos os dados locais de leitura que ela guardou (cache de leitura e relatório
    * offline, ambos por conta). A fila de operações pendentes é outra coisa e não é tocada.
    */
   const forgetLocalData = useCallback(async () => {
+    generationRef.current += 1;
+    enabledRef.current = false;
     const option = await readOpenOfflineOption().catch(() => null);
     await clearOpenOfflineOption();
-    if (persistTimer.current) {
-      clearTimeout(persistTimer.current);
-      persistTimer.current = null;
-    }
+    // Uma escrita já em curso termina antes de apagar; as que ainda esperavam desistem (geração).
+    await persistChain.current.catch(() => undefined);
     const ids = new Set<string>();
     if (option?.userId) ids.add(option.userId);
     if (accountRef.current) ids.add(accountRef.current);
@@ -217,6 +227,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         }
         return response.accessToken;
       } catch (error) {
+        lastSessionErrorRef.current = error;
         if (isSessionRejected(error)) await erase();
         throw error;
       }
@@ -235,6 +246,14 @@ export function AuthProvider({ children }: PropsWithChildren) {
    */
   const openLocalSession = useCallback(async (option: OpenOfflineOption) => {
     const stored = (await cache().load(option.userId)) ?? emptyReadSnapshot(option.userId);
+    // B1: opção ligada sem nenhum dado guardado (ex.: o app foi fechado no meio da gravação ao
+    // ligar) não abre uma sessão local vazia com «Desatualizado» sem hora: pede login como hoje e
+    // tira o registo, para a próxima vez com internet ligar de novo já com dados.
+    if (!stored.savedAt || Object.keys(stored.entries).length === 0) {
+      accountRef.current = option.userId;
+      await forgetLocalData();
+      return false;
+    }
     enabledRef.current = true;
     accountRef.current = option.userId;
     snapshotRef.current = stored;
@@ -243,7 +262,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
     localOnlyRef.current = true;
     setLocalOnlyState(true);
     setSession({ accessToken: LOCAL_SESSION_TOKEN, expiresAt: null, user: option.user });
-  }, [cache]);
+    return true;
+  }, [cache, forgetLocalData]);
 
   useEffect(() => {
     void (async () => {
@@ -255,6 +275,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         // refresh token ainda guardado, abre com os dados locais desta conta.
         if (!isSessionRejected(error)) {
           const [option, refreshToken] = await Promise.all([readOpenOfflineOption(), getRefreshToken()]);
+          // B1: só abre sessão local com dados desta conta já guardados; sem eles, fica o login.
           if (option && refreshToken) await openLocalSession(option);
         }
       } finally {
@@ -302,19 +323,15 @@ export function AuthProvider({ children }: PropsWithChildren) {
         for (const oldest of paths.slice(0, paths.length - MAX_CACHED_READS)) delete snapshot.entries[oldest];
       }
       setLastSyncedAt(now);
-      schedulePersist();
+      void persistSnapshot();
     },
-  }), [schedulePersist]);
+  }), [persistSnapshot]);
 
   useEffect(() => {
     setReadGateway(gateway);
     return () => {
       setReadGateway(null);
-      if (persistTimer.current) {
-        clearTimeout(persistTimer.current);
-        persistTimer.current = null;
-        void persistSnapshot();
-      }
+      void persistSnapshot();
     };
   }, [gateway, persistSnapshot]);
 
@@ -337,29 +354,42 @@ export function AuthProvider({ children }: PropsWithChildren) {
   /**
    * O1/O2 — padrão desligado: só liga com sessão de verdade (não na sessão local nem no login).
    * O4 — desligar apaga a opção e os dados locais de leitura; na sessão local volta ao login.
+   * B1 — ligar só vale depois de os dados desta conta estarem guardados neste aparelho: relê
+   * agora as leituras canônicas das abas e grava o retrato em disco antes de resolver. Se nada
+   * puder ser guardado (sem servidor neste instante), a opção volta a desligada e devolve
+   * `false`, para o ecrã dizer a verdade em vez de ligar uma opção que abriria o app vazio.
    */
-  const setOpenOffline = useCallback(async (enabled: boolean) => {
+  const setOpenOffline = useCallback(async (enabled: boolean): Promise<boolean> => {
     const user = session.user;
     const realSession = Boolean(session.accessToken) && !localOnlyRef.current;
     if (enabled) {
-      if (!user || !realSession) return;
+      // Defesa em profundidade (O2): sem sessão de verdade — ou na sessão local, que é só leitura —
+      // não liga nada, não grava nada e não esvazia o que já está guardado.
+      if (!user || !realSession) return false;
+      lastSessionErrorRef.current = null;
       await writeOpenOfflineOption({ version: 1, userId: user.id, enabled: true, user: { id: user.id, email: user.email, displayName: user.displayName } });
-      if (persistTimer.current) {
-        clearTimeout(persistTimer.current);
-        persistTimer.current = null;
-      }
       enabledRef.current = true;
       accountRef.current = user.id;
-      const fresh = emptyReadSnapshot(user.id);
-      snapshotRef.current = fresh;
+      snapshotRef.current = emptyReadSnapshot(user.id);
       setLastSyncedAt(null);
-      setOpenOfflineEnabled(true);
+      let saved = 0;
       try {
-        await cache().save(user.id, fresh);
+        saved = await warmLocalData(authorizedRequest);
       } catch {
-        // Sem disco: guarda em memória enquanto o app estiver aberto.
+        saved = 0;
       }
-      return;
+      const savedAt = snapshotRef.current.savedAt;
+      await persistSnapshot();
+      // C3: se a renovação que a leitura forçou descobriu que o servidor recusou a sessão, o
+      // refresh já limpou tudo (e a geração já fez a escrita pendente desistir); nada para ligar.
+      if (isSessionRejected(lastSessionErrorRef.current) || !(await getRefreshToken())) return false;
+      if (saved === 0 || !savedAt) {
+        await forgetLocalData();
+        return false;
+      }
+      setLastSyncedAt(savedAt);
+      setOpenOfflineEnabled(true);
+      return true;
     }
     await forgetLocalData();
     if (localOnlyRef.current) {
@@ -368,9 +398,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
       accountRef.current = null;
       setSession(createInitialSessionState());
     }
-  }, [cache, forgetLocalData, session]);
+    return true;
+  }, [authorizedRequest, forgetLocalData, persistSnapshot, session]);
 
   const renewSession = useCallback(async (): Promise<boolean> => {
+    lastSessionErrorRef.current = null;
     try {
       return Boolean(await refresh());
     } catch {

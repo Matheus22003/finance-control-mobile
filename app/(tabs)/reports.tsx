@@ -14,11 +14,15 @@ import { formatMonth, formatMonthLabel, localMonth, shiftMonth } from '@/core/fi
 import { money } from '@/core/finance/money';
 import { formatReportOutcome } from '@/core/finance/report-summary';
 import { useOffline } from '@/core/offline/context';
+import { needsNetworkNotice, useLocalData } from '@/core/offline/local-data-context';
 import { createReportCache, type CachedReport } from '@/core/offline/report-cache';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const WINDOW_MONTHS = 6;
+// B2: na sessão local (aberta sem internet) exportar CSV e trocar o período precisam da rede.
+export const READ_ONLY_REPORTS_TEXT = 'Sem internet: exportar o relatório em CSV precisa da rede para isto.';
+export const READ_ONLY_REPORTS_PERIOD_TEXT = 'Sem internet: trocar o período precisa da rede para isto. Este é o relatório guardado neste aparelho.';
 const percent = (value: number | string) => `${Math.round(Number(value))}%`;
 const savedAtLabel = (iso: string) => {
   const date = new Date(iso);
@@ -34,6 +38,13 @@ export default function Reports() {
   const isOffline = offline.offline;
   const offlineRef = useRef(offline.offline);
   offlineRef.current = offline.offline;
+  // B2: sessão local = dados guardados; o relatório do período guardado vem da cache de leitura.
+  const localData = useLocalData();
+  const localOnly = localData.stale;
+  const localOnlyRef = useRef(localData.stale);
+  localOnlyRef.current = localData.stale;
+  const lastSyncedAtRef = useRef(localData.lastSyncedAt);
+  lastSyncedAtRef.current = localData.lastSyncedAt;
   const userId = user?.id ?? null;
   const cacheRef = useRef<ReturnType<typeof createReportCache> | null>(null);
   const [to, setTo] = useState(() => localMonth());
@@ -70,8 +81,9 @@ export default function Reports() {
   const load = useCallback(async () => {
     const requestId = ++loadRequestId.current;
     setFailed(false);
-    if (offlineRef.current) {
+    if (offlineRef.current && !localOnlyRef.current) {
       // Sem servidor: não chama a API; o último relatório salvo aparece com a marca de desatualizado.
+      // Na sessão local (item 14) o relatório guardado deste período vem da cache de leitura.
       if (mounted.current && requestId === loadRequestId.current) setLoading(false);
       return;
     }
@@ -79,12 +91,13 @@ export default function Reports() {
       const nextReport = await authorizedRequest(token => getReportOverview(token, from, to));
       if (!mounted.current || requestId !== loadRequestId.current) return;
       loadedRangeRef.current = rangeKey;
-      const saved = new Date().toISOString();
+      // Na sessão local a resposta é a cópia guardada: a hora é a da última sincronização, não agora.
+      const saved = localOnlyRef.current ? lastSyncedAtRef.current : new Date().toISOString();
       setReport(nextReport);
       setReportRange(rangeKey);
       setSavedAt(saved);
       setFailedRefresh(false);
-      if (userId) void getCache().save(userId, { from, to, savedAt: saved, report: nextReport });
+      if (userId && !localOnlyRef.current && saved) void getCache().save(userId, { from, to, savedAt: saved, report: nextReport });
     } catch {
       if (!mounted.current || requestId !== loadRequestId.current) return;
       if (loadedRangeRef.current !== rangeKey) {
@@ -136,12 +149,17 @@ export default function Reports() {
 
   const canMoveForward = to < localMonth();
   function slide(delta: number) {
-    if (isOffline || (delta > 0 && !canMoveForward)) return;
+    if (isOffline || localOnly || (delta > 0 && !canMoveForward)) return;
     setFrom(current => shiftMonth(current, delta));
     setTo(current => shiftMonth(current, delta));
   }
 
   async function exportCsv() {
+    if (localOnly) {
+      // B2: a sessão local não tem servidor; avisar que precisa da rede, sem culpar o servidor.
+      showNotice('Sem internet', needsNetworkNotice('exportar o relatório em CSV'), 'info');
+      return;
+    }
     if (isOffline) {
       blockOffline('exportar o relatório em CSV');
       return;
@@ -168,13 +186,13 @@ export default function Reports() {
 
   // Offline mostra o último estado (mesmo que de outro período); online só o do período selecionado.
   const shown = report && (isOffline || reportRange === rangeKey) ? report : null;
-  const stale = shown !== null && (isOffline || failedRefresh);
+  const stale = shown !== null && (isOffline || localOnly || failedRefresh);
   // O período exibido é o do relatório mostrado (os dados carregados podem não ter fromMonth/toMonth em respostas antigas de teste).
   const periodFrom = stale && shown!.fromMonth ? shown!.fromMonth : from;
   const periodTo = stale && shown!.toMonth ? shown!.toMonth : to;
   const savedLabel = savedAt ? savedAtLabel(savedAt) : null;
-  const moveEnabled = !isOffline && canMoveForward;
-  const exportBlocked = exporting || isOffline;
+  const moveEnabled = !isOffline && !localOnly && canMoveForward;
+  const exportBlocked = exporting || isOffline || localOnly;
 
   return (
     <Screen
@@ -193,8 +211,8 @@ export default function Reports() {
       </Text>
 
       <View style={[s.period, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Pressable accessibilityLabel="Período anterior" accessibilityState={{ disabled: isOffline }} disabled={isOffline} onPress={() => slide(-1)}>
-          <Text style={[s.arrow, { color: isOffline ? colors.border : colors.primary }]}>‹</Text>
+        <Pressable accessibilityLabel="Período anterior" accessibilityState={{ disabled: isOffline || localOnly }} disabled={isOffline || localOnly} onPress={() => slide(-1)}>
+          <Text style={[s.arrow, { color: isOffline || localOnly ? colors.border : colors.primary }]}>‹</Text>
         </Pressable>
         <View style={s.periodCenter}>
           <Text style={[s.periodLabel, { color: colors.textMuted }]}>Período</Text>
@@ -216,14 +234,18 @@ export default function Reports() {
         <View accessibilityRole="alert" style={[s.staleBanner, { backgroundColor: colors.surfaceMuted, borderColor: colors.warning }]}>
           <Text style={[s.staleBadge, { color: colors.warning }]}>Desatualizado</Text>
           <Text style={[s.muted, { color: colors.textMuted }]}>
-            {isOffline
+            {isOffline || localOnly
               ? `Sem conexão com o servidor. Este é o último relatório carregado${savedLabel ? ` em ${savedLabel}` : ''} e pode estar desatualizado.`
               : 'Não foi possível atualizar agora. Este é o último relatório carregado e pode estar desatualizado.'}
           </Text>
         </View>
       ) : null}
 
-      {isOffline && !shown ? (
+      {localOnly && !shown && !loading ? (
+        <Text style={[s.muted, { color: colors.textMuted }]}>{READ_ONLY_REPORTS_PERIOD_TEXT}</Text>
+      ) : null}
+
+      {isOffline && !shown && !localOnly ? (
         <OfflineNotice message={offlineAction ?? 'carregar relatórios'} onRetry={async () => { await offline.refreshOnline().catch(() => false); }} />
       ) : null}
 
@@ -233,7 +255,9 @@ export default function Reports() {
         <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Text style={[s.summary, { color: colors.text }]}>Não foi possível carregar o relatório</Text>
           <Text style={[s.muted, { color: colors.textMuted }]}>
-            Verifique sua conexão e tente novamente.
+            {localOnly
+              ? 'Sem internet: este relatório não está guardado neste aparelho. Conecte-se e tente novamente.'
+              : 'Verifique sua conexão e tente novamente.'}
           </Text>
           <Pressable onPress={() => { setLoading(true); void load(); }} style={[s.retry, { borderColor: colors.primary }]}>
             <Text style={[s.retryText, { color: colors.primary }]}>Tentar novamente</Text>
@@ -297,12 +321,14 @@ export default function Reports() {
             accessibilityLabel="Exportar CSV"
             accessibilityState={{ disabled: exportBlocked }}
             disabled={exportBlocked}
-            onPress={exportBlocked ? undefined : () => void exportCsv()}
+            onPress={() => void exportCsv()}
             style={[s.export, { backgroundColor: colors.primary }, exportBlocked && s.disabled]}
           >
             {exporting ? <ActivityIndicator color="#fff" /> : <Text style={s.exportText}>Exportar CSV</Text>}
           </Pressable>
-          {isOffline ? (
+          {localOnly ? (
+            <Text style={[s.muted, { color: colors.textMuted }]}>{READ_ONLY_REPORTS_TEXT}</Text>
+          ) : isOffline ? (
             <Text style={[s.muted, { color: colors.textMuted }]}>
               Exportar CSV precisa de internet. Os números acima continuam disponíveis para consulta.
             </Text>
