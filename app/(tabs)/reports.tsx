@@ -10,7 +10,8 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { downloadReportCsv, getReportOverview, type ReportOverview } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
-import { formatMonth, localMonth, shiftMonth } from '@/core/finance/month';
+import { formatMonth, formatMonthLabel, localMonth, shiftMonth } from '@/core/finance/month';
+import { money } from '@/core/finance/money';
 import { formatReportOutcome } from '@/core/finance/report-summary';
 import { useOffline } from '@/core/offline/context';
 import { createReportCache, type CachedReport } from '@/core/offline/report-cache';
@@ -18,8 +19,6 @@ import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
 const WINDOW_MONTHS = 6;
-const money = (value: number | string) =>
-  new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 const percent = (value: number | string) => `${Math.round(Number(value))}%`;
 const savedAtLabel = (iso: string) => {
   const date = new Date(iso);
@@ -266,7 +265,7 @@ export default function Reports() {
             <Info label="Média de receitas" value={money(shown.highlights.averageMonthlyIncome)} c={colors} />
             <Info label="Média de despesas" value={money(shown.highlights.averageMonthlyExpenses)} c={colors} />
             <Info label="Maior categoria" value={shown.highlights.highestExpenseCategory ?? '—'} c={colors} />
-            <Info label="Melhor mês" value={shown.highlights.bestBalanceMonth ?? '—'} c={colors} />
+            <Info label="Melhor mês" value={formatMonthLabel(shown.highlights.bestBalanceMonth)} c={colors} />
           </View>
 
           <Text style={[s.section, { color: colors.text }]}>Despesas por categoria</Text>

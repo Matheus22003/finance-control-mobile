@@ -504,6 +504,34 @@ describe('U6-3 (ii): o tamanho da lista do mês não empurra o cartão de Pendê
   });
 });
 
+// UX-003 (evidência M06-offline-criado.png / M06-offline-pendencias-rolado.png): em modo avião,
+// no topo via-se o título, a mensagem e um traço, sem o item da fila — o item só aparecia a rolar.
+// A causa era o cartão nascer depois da lista do mês; a P2 (U6-3 ii) trouxe-o para cima da lista.
+// Este teste guarda o resultado na condição exacta da evidência: offline, com linhas no mês.
+describe('UX-003: em modo avião o cartão de Pendências já mostra o item à frente da lista', () => {
+  it('offline, heading, message and queued item are all before the month list, so none of them sits below the fold', async () => {
+    fetchState.expenses = [
+      firstExpense,
+      { ...firstExpense, id: 'expense-2', description: 'Onibus ficticio', amount: 10, transactionDate: `${localMonth()}-23`, category: 'TRANSPORT' },
+      { ...firstExpense, id: 'expense-3', description: 'Padaria ficticia', amount: 7.5, transactionDate: `${localMonth()}-22`, category: 'FOOD' },
+    ];
+    setOffline({ items: [localCreate()], online: false, offline: true });
+    const root = await renderScreen();
+    const text = getAllText(root);
+    const [year, month] = localMonth().split('-');
+    // O cartão inteiro, do título à data do item, existe antes do título da lista do mês.
+    expect(text).toContain('Pendências (1)');
+    const card = pendenciasText(root);
+    expect(card).toContain('Sem conexão com o servidor. Estes lançamentos estão guardados neste aparelho e serão enviados quando a rede voltar.');
+    expect(card).toContain('Padaria ficticia');
+    expect(card).toContain('aguardando sincronizar');
+    expect(card).toContain(`Despesa · R$ 25,00 · 24/${month}/${year}`);
+    const listStart = text.indexOf('Lançamentos do mês');
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(listStart);
+    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Mercado ficticio'));
+  });
+});
+
 describe('UX-006: o cartão de Pendências só aparece quando há algo a ver', () => {
   it('a fast healthy online send never shows the card', async () => {
     setOffline({ items: [localCreate()] });

@@ -1897,7 +1897,9 @@ describe('finances list with the offline queue', () => {
     await tap(root, 'Editar Padaria ficticia');
     expect(testState.push).toHaveBeenCalledWith({ pathname: '/transaction-edit', params: { id: 'local:1', kind: 'expense' } });
     expect(text).toContain('Pendências (1)');
-    expect(text).toContain('Despesa · R$ 25,00 · ' + `${localMonth()}-24`);
+    // UX-004: o cartão mostra a data como a lista do mês (dd/mm/aaaa), já não o valor em bruto.
+    const [year, month] = localMonth().split('-');
+    expect(text).toContain(`Despesa · R$ 25,00 · 24/${month}/${year}`);
   });
 
   it('removing a local create takes it out at the tap, cancels it through the queue without any server call and drops the total', async () => {

@@ -12,9 +12,8 @@ import { useAuth } from '@/core/auth/auth-context';
 import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { categoryLabel } from '@/core/finance/labels';
+import { money } from '@/core/finance/money';
 import { palette, radius } from '@/constants/Colors';
-
-const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 
 export default function Debts() {
   const colors = palette[useColorScheme() ?? 'light'];

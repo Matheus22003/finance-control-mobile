@@ -11,6 +11,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { addContribution, createGoal, createRecurring, deleteBudget, deleteExpense, deleteGoal, deleteIncome, deleteRecurring, getBudget, getCashFlowProjection, getGoals, getRecurring, getTransactions, isExpense, setBudget, updateRecurring, type CashFlowProjection, type Expense, type FinancialGoal, type Income, type MonthlyBudget, type RecurringTransaction } from '@/core/api/finance-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { formatMonth, localDate, localMonth, shiftMonth } from '@/core/finance/month';
+import { money } from '@/core/finance/money';
 import { isoDateToBr } from '@/core/finance/date-input';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
@@ -20,7 +21,6 @@ import { buildFinanceRows, isConflictItem, offlineStatusLabel, pendingCardSubtit
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
 
-const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 const categories = ['FOOD', 'TRANSPORT', 'RENT', 'LEISURE', 'HEALTH', 'OTHER'];
 /** Identifica uma falha nova do mesmo item (o contador sobe a cada nova rodada que falha). */
 const failureKey = (item: OfflineItem) => `${item.id}:${item.attempts}`;

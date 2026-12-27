@@ -19,12 +19,12 @@ import { useAuth } from '@/core/auth/auth-context';
 import { SessionRenewedError } from '@/core/auth/authorized-request';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
 import { brDateToIso, isoDateToBr } from '@/core/finance/date-input';
+import { money } from '@/core/finance/money';
 import { useOffline } from '@/core/offline/context';
 import { offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
 const pageSize = 15;
-const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 const matchReasons = {
   SAME_DATE_AMOUNT_DESCRIPTION: 'Mesma data, valor e descrição',
   SAME_DATE_AND_AMOUNT: 'Mesma data e valor',
@@ -32,7 +32,7 @@ const matchReasons = {
 };
 
 function describeEntry(entry: ImportEntry) {
-  return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${brl.format(entry.amountCents / 100)} · ${isoDateToBr(entry.transactionDate)}`;
+  return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${money(entry.amountCents / 100)} · ${isoDateToBr(entry.transactionDate)}`;
 }
 
 function importCodeMessage(code: string | null) {

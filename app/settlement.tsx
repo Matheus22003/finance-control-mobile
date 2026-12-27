@@ -8,11 +8,10 @@ import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { getSettlement, recordSettlementTransfer, type Settlement, type SimplifiedTransfer } from '@/core/api/debts-api';
 import { useAuth } from '@/core/auth/auth-context';
+import { money } from '@/core/finance/money';
 import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
-
-const money = (v: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(v));
 
 export default function SettlementScreen() {
   const c = palette[useColorScheme() ?? 'light'];

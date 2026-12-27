@@ -11,14 +11,13 @@ import { Brand } from '@/components/Brand';
 import { Screen } from '@/components/Screen';
 import { useColorScheme } from '@/components/useColorScheme';
 import { getDashboard, type Dashboard } from '@/core/api/finance-api';
+import { money } from '@/core/finance/money';
 import { sendMobilePushTest } from '@/core/api/mobile-device-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { isPushTestEnabled } from '@/core/notifications/push-test-availability';
 import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
-
-const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 
 const actionSymbols = {
   add: { ios: 'plus.circle.fill', android: 'add_circle', web: 'add_circle' },
