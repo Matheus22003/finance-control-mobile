@@ -1,5 +1,4 @@
-const money = (value: number) =>
-  new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value);
+import { money } from './money';
 
 const percent = (value: number | string) => `${Math.round(Number(value))}%`;
 

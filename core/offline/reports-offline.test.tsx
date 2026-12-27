@@ -283,4 +283,33 @@ describe('reports without connection', () => {
     expect(testState.downloadReportCsv).toHaveBeenCalledOnce();
     expect(testState.share).toHaveBeenCalledWith(expect.objectContaining({ message: 'mes,valor\n2026-12,120' }));
   });
+
+  // UX-009: no print do M30 o cartão dizia «julho de 2026 — dezembro de 2026» e, ao lado, «Melhor
+  // mês: 2026-07». O destaque tem de usar o mesmo mês por extenso do período.
+  it('shows the best month by name, not as a raw YYYY-MM (UX-009)', async () => {
+    const data = report(120);
+    data.highlights.bestBalanceMonth = '2026-07';
+    testState.getReportOverview.mockResolvedValue(data);
+    const root = await renderScreen();
+    const text = getAllText(root);
+    expect(text).toContain('Melhor mês | julho de 2026');
+    expect(text).not.toContain('2026-07');
+  });
+
+  it('keeps the dash when the server sends no best month', async () => {
+    const data = report(120);
+    data.highlights.bestBalanceMonth = null;
+    testState.getReportOverview.mockResolvedValue(data);
+    const root = await renderScreen();
+    expect(getAllText(root)).toContain('Melhor mês | —');
+  });
+
+  // UX-008: «-R$ 45,67» (Intl, hífen colado) no Início contra «− R$ 45,67» na lista. Uma só grafia.
+  it('writes a negative balance with the same minus sign as the month list (UX-008)', async () => {
+    testState.getReportOverview.mockResolvedValue(report(-45.67));
+    const root = await renderScreen();
+    const text = getAllText(root);
+    expect(text).toContain('− R$ 45,67');
+    expect(text).not.toContain('-R$');
+  });
 });

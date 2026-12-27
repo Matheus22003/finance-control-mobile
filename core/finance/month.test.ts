@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatMonth, localDate, localMonth, monthDateRange, shiftMonth } from '@/core/finance/month';
+import { formatMonth, formatMonthLabel, localDate, localMonth, monthDateRange, shiftMonth } from '@/core/finance/month';
 
 describe('localMonth', () => {
   it('derives the current month from the device calendar, not UTC', () => {
@@ -51,5 +51,22 @@ describe('formatMonth', () => {
   it('formats a month label in Brazilian Portuguese', () => {
     expect(formatMonth('2026-09')).toBe('setembro de 2026');
     expect(formatMonth('2026-01')).toBe('janeiro de 2026');
+  });
+});
+
+// UX-009: em Relatórios, «Melhor mês» mostrava o valor cru do servidor («2026-07») ao lado de
+// «julho de 2026 — dezembro de 2026». O rótulo legível é o mesmo dos outros meses da tela.
+describe('formatMonthLabel', () => {
+  it('formats a server month as a readable label', () => {
+    expect(formatMonthLabel('2026-07')).toBe('julho de 2026');
+    expect(formatMonthLabel('2026-12')).toBe('dezembro de 2026');
+  });
+
+  it('falls back to the dash when the month is missing or not a YYYY-MM value', () => {
+    expect(formatMonthLabel(null)).toBe('—');
+    expect(formatMonthLabel(undefined)).toBe('—');
+    expect(formatMonthLabel('')).toBe('—');
+    expect(formatMonthLabel('2026-13')).toBe('—');
+    expect(formatMonthLabel('julho')).toBe('—');
   });
 });

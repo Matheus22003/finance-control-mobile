@@ -184,3 +184,32 @@ describe('sign out with offline pending items', () => {
     expect(testState.items).toHaveLength(2);
   });
 });
+
+// UX-008: o saldo negativo do Início saía «-R$ 45,67» (hífen do Intl) e a lista do mês
+// «− R$ 45,67» (menos tipográfico com espaço). O Início passa a usar a mesma grafia.
+describe('UX-008: negative amounts use the same spelling as the month list', () => {
+  beforeEach(() => {
+    testState.items = [];
+    testState.getDashboard.mockReset();
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
+  it('writes a negative balance with the typographic minus and a space', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: -45.67, totalIncome: 0, totalExpenses: 45.67 });
+    const root = await renderHome();
+    const text = getAllText(root).replace(/\u00a0/g, ' ');
+    expect(text).toContain('Saldo disponível | − R$ 45,67');
+    expect(text).not.toContain('-R$');
+  });
+
+  it('keeps a positive balance and zero as before', async () => {
+    testState.getDashboard.mockResolvedValue({ balance: 45.67, totalIncome: 45.67, totalExpenses: 0 });
+    const root = await renderHome();
+    expect(getAllText(root).replace(/\u00a0/g, ' ')).toContain('Saldo disponível | R$ 45,67');
+  });
+});

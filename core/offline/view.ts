@@ -1,4 +1,5 @@
 import { isExpense, type Expense, type Income } from '@/core/api/finance-api';
+import { isoDateToBr } from '@/core/finance/date-input';
 
 import { toLocalEntry } from './controller';
 import type { OfflineConflict, OfflineDeleteItem, OfflineItem, OfflineResource, OfflineSyncStatus, OfflineUpdateItem } from './types';
@@ -114,14 +115,16 @@ export function pendingTitle(item: OfflineItem): string {
   return `Remover: ${item.summary.description}`;
 }
 
+// UX-004: o cartão de Pendências mostrava a data em bruto do payload («2026-12-25») ao lado da
+// lista do mês, que já usa «25/12/2026». Uma só grafia na mesma tela: `isoDateToBr` nos três casos.
 export function pendingSubtitle(item: OfflineItem, formatMoney: (amount: number) => string): string {
   if (item.op === 'create') {
-    return `${resourceLabel(item.resource)} · ${formatMoney(item.payload.amount)} · ${item.payload.transactionDate}`;
+    return `${resourceLabel(item.resource)} · ${formatMoney(item.payload.amount)} · ${isoDateToBr(item.payload.transactionDate)}`;
   }
   if (item.op === 'update') {
-    return `Nova versão · ${formatMoney(item.payload.amount)} · ${item.payload.transactionDate}`;
+    return `Nova versão · ${formatMoney(item.payload.amount)} · ${isoDateToBr(item.payload.transactionDate)}`;
   }
-  return `Remoção de ${resourceLabel(item.resource).toLowerCase()} · ${formatMoney(item.summary.amount)} · ${item.summary.transactionDate}`;
+  return `Remoção de ${resourceLabel(item.resource).toLowerCase()} · ${formatMoney(item.summary.amount)} · ${isoDateToBr(item.summary.transactionDate)}`;
 }
 
 export function isConflictItem(item: OfflineItem): item is (OfflineUpdateItem | OfflineDeleteItem) & { conflict: OfflineConflict } {

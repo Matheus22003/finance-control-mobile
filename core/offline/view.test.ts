@@ -116,11 +116,27 @@ describe('finance rows with offline items', () => {
     const create = createItem();
     const removal = deleteItem();
     expect(pendingTitle(create)).toBe('Padaria ficticia');
-    expect(pendingSubtitle(create, money)).toBe('Despesa · R$25 · 2026-12-24');
+    expect(pendingSubtitle(create, money)).toBe('Despesa · R$25 · 24/12/2026');
     expect(pendingTitle(removal)).toBe('Remover: Mercado ficticio');
-    expect(pendingSubtitle(removal, money)).toBe('Remoção de despesa · R$100 · 2026-12-10');
+    expect(pendingSubtitle(removal, money)).toBe('Remoção de despesa · R$100 · 10/12/2026');
     const items: OfflineItem[] = [create, removal];
     expect(items).toHaveLength(2);
+  });
+
+  // UX-004: o mesmo lançamento aparecia com duas datas na mesma tela — «25/12/2026» na linha
+  // da lista e «2026-12-25» no cartão de Pendências. O cartão passa a usar a mesma grafia.
+  it('writes the date of every pending operation as dd/mm/aaaa, like the month list (UX-004)', () => {
+    const create = createItem();
+    const removal = deleteItem();
+    const update: OfflineUpdateItem = {
+      op: 'update', id: 'update:1', resource: 'expense', serverId: 'exp-1', expectedUpdatedAt: '2026-12-10T08:00:00Z',
+      payload: { description: 'Mercado editado', amount: 120, transactionDate: '2026-12-10', category: 'FOOD' },
+      status: 'pending', attempts: 0, createdAt: '2026-12-10T09:00:00Z',
+    };
+    for (const subtitle of [pendingSubtitle(create, money), pendingSubtitle(removal, money), pendingSubtitle(update, money)]) {
+      expect(subtitle).toMatch(/\d{2}\/\d{2}\/\d{4}$/);
+      expect(subtitle).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+    }
   });
 
   describe('pending edits', () => {
@@ -187,7 +203,7 @@ describe('finance rows with offline items', () => {
 
     it('describes a pending edit and recognizes conflict items', () => {
       expect(pendingTitle(update())).toBe('Alteração: Mercado editado');
-      expect(pendingSubtitle(update(), money)).toBe('Nova versão · R$120 · 2026-12-10');
+      expect(pendingSubtitle(update(), money)).toBe('Nova versão · R$120 · 10/12/2026');
       expect(isConflictItem(update())).toBe(false);
       expect(isConflictItem(update({ errorKind: 'conflict', conflict: { itemId: 'update:1', local: { description: 'a', amount: 1, transactionDate: '2026-12-10' }, server: { description: 'b', amount: 2, transactionDate: '2026-12-11' } } }))).toBe(true);
       const conflictedDelete = deleteItem({ status: 'failed', errorKind: 'conflict', conflict: { itemId: 'delete:1', local: { description: 'Mercado ficticio', amount: 100, transactionDate: '2026-12-10' }, server: { description: 'Mercado outro', amount: 110, transactionDate: '2026-12-10' }, serverUpdatedAt: '2026-12-24T12:00:00Z' } });

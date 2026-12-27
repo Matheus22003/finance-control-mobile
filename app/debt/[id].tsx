@@ -10,12 +10,11 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { createPayment, getDebt, getDebtPayments, type Debt, type Payment } from '@/core/api/debts-api';
 import { useAuth } from '@/core/auth/auth-context';
 import { localDate } from '@/core/finance/month';
+import { money } from '@/core/finance/money';
 import { categoryLabel } from '@/core/finance/labels';
 import { useOffline } from '@/core/offline/context';
 import { useScreenRefresh } from '@/core/refresh/refresh-context';
 import { palette, radius } from '@/constants/Colors';
-
-const money = (value: number | string) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(value));
 
 export default function DebtDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();

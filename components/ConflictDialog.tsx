@@ -3,11 +3,10 @@ import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'rea
 
 import { useColorScheme } from '@/components/useColorScheme';
 import { isoDateToBr } from '@/core/finance/date-input';
+import { money } from '@/core/finance/money';
 import { categoryLabel } from '@/core/finance/labels';
 import type { ConflictChoice, EditableSnapshot, OfflineConflict } from '@/core/offline/types';
 import { palette, radius } from '@/constants/Colors';
-
-const money = (value: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value);
 
 export type ConflictDialogProps = {
   visible: boolean;

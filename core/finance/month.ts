@@ -53,3 +53,14 @@ export function formatMonth(value: string): string {
     timeZone: 'UTC',
   }).format(parseMonth(value));
 }
+
+/**
+ * Rótulo legível de um mês vindo do servidor (UX-009): `2026-07` → `julho de 2026`.
+ * Valor em falta ou fora do formato `YYYY-MM` devolve o travessão, sem lançar na renderização.
+ */
+export function formatMonthLabel(value: string | null | undefined): string {
+  if (!value || !MONTH_PATTERN.test(value)) return '—';
+  const month = Number(value.slice(5, 7));
+  if (month < 1 || month > 12) return '—';
+  return formatMonth(value);
+}
