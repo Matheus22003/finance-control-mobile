@@ -15,6 +15,10 @@ import {
   type ImportChoice, type ImportDecision, type ImportEntry, type ImportItem, type PdfImport, type PdfKind,
 } from '@/core/api/pdf-import-api';
 import { ApiError } from '@/core/api/request';
+import {
+  PDF_IMPORT_GENERIC_MESSAGE, PDF_TOO_LARGE_MESSAGE, SHARED_PDF_UNAVAILABLE_MESSAGE, pdfImportCodeMessage,
+} from '@/core/api/pdf-import-messages';
+import { usePendingSharedPdf } from '@/core/share/pending-pdf-context';
 import { useAuth } from '@/core/auth/auth-context';
 import { SessionRenewedError } from '@/core/auth/authorized-request';
 import { useNotifyRefreshHint } from '@/core/refresh/refresh-context';
@@ -39,31 +43,16 @@ function describeEntry(entry: ImportEntry) {
   return `${entry.kind === 'INCOME' ? 'Receita' : 'Despesa'} · ${money(entry.amountCents / 100)} · ${isoDateToBr(entry.transactionDate)}`;
 }
 
-function importCodeMessage(code: string | null) {
-  switch (code) {
-    case 'PDF_PASSWORD_REQUIRED':
-      return 'Este PDF pede senha para abrir. Baixe no banco a versão sem senha (ou use o extrato em PDF normal) e importe de novo.';
-    case 'PDF_NO_SUPPORTED_ROWS':
-      return 'O PDF abriu, mas não encontramos lançamentos nele. Confira se é um extrato ou uma fatura (não um comprovante ou resumo) e se o texto pode ser selecionado.';
-    case 'PDF_UNREADABLE':
-      return 'Não conseguimos ler este PDF. Se for uma foto ou digitalização (imagem), baixe o extrato original em PDF pelo site ou app do banco.';
-    case 'PDF_TOO_MANY_PAGES':
-      return 'Este PDF tem páginas demais. Importe um período menor, de até 20 páginas.';
-    default:
-      return null;
-  }
-}
-
 function importError(error: unknown, fallback: string) {
   if (error instanceof SessionRenewedError) return 'Sessão renovada. Toque em Consultar importação e revise antes de continuar.';
   if (!(error instanceof ApiError)) return fallback;
   switch (error.status) {
     case 401: return 'Sua sessão expirou. Entre novamente.';
     case 404: return 'Este rascunho não está mais disponível.';
-    case 413: return 'O PDF pode ter até 5 MiB.';
+    case 413: return PDF_TOO_LARGE_MESSAGE;
     case 415: return 'Escolha um arquivo PDF.';
-    case 422: return importCodeMessage(error.code)
-      ?? 'Não foi possível ler os lançamentos deste PDF. Confira se ele tem texto selecionável (não é foto ou digitalização) e no máximo 20 páginas.';
+    case 422: return pdfImportCodeMessage(error.code)
+      ?? PDF_IMPORT_GENERIC_MESSAGE;
     case 429: return 'Há muitos envios agora. Aguarde alguns instantes e tente novamente.';
     default: return fallback;
   }
@@ -78,6 +67,7 @@ export default function ImportPdfScreen() {
   const offline = useOffline();
   // B2: sessão local = dados guardados; importar PDF fica desligado.
   const localOnly = useLocalData().stale;
+  const shared = usePendingSharedPdf();
   const needsNetwork = offline.offline || localOnly;
   const networkGuidance = (action: string) => (localOnly ? needsNetworkNotice(action) : offlineGuidance(action));
   const busyRef = useRef(false);
@@ -118,6 +108,7 @@ export default function ImportPdfScreen() {
   }
 
   function pick() {
+    shared.clearNotice();
     if (needsNetwork) {
       setError(networkGuidance('importar um PDF'));
       return;
@@ -144,6 +135,49 @@ export default function ImportPdfScreen() {
       setBusy('Enviando e comparando lançamentos…');
       accept(await authorizedRequest(token => uploadPdf(token, body, kind, period)));
     }, 'Não foi possível importar. Confira a conexão e escolha o mesmo PDF para tentar novamente.');
+  }
+
+  // PDF recebido pelo compartilhamento do Android: só sai daqui quando o utilizador confirma o
+  // tipo (Extrato/Fatura) e toca em importar. O arquivo já está na cache do app; vai pelo mesmo
+  // caminho de revisão, conflitos e confirmação do seletor de arquivo.
+  function sendShared() {
+    if (!shared.pending) return;
+    if (needsNetwork) {
+      setError(networkGuidance('importar um PDF'));
+      return;
+    }
+    const typed = periodEnd.trim();
+    const period = typed ? brDateToIso(typed) ?? '' : '';
+    if (typed && !period) {
+      setError('Informe uma data válida no formato dd/mm/aaaa.');
+      return;
+    }
+    void run('Lendo o PDF…', async () => {
+      let bytes: Uint8Array<ArrayBuffer>;
+      try {
+        bytes = await shared.readBytes();
+      } catch {
+        setError(SHARED_PDF_UNAVAILABLE_MESSAGE);
+        return;
+      }
+      const body = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
+      setBusy('Enviando e comparando lançamentos…');
+      const next = await authorizedRequest(token => uploadPdf(token, body, kind, period));
+      await shared.complete();
+      accept(next);
+    }, 'Não foi possível importar. Confira a conexão e toque em Importar PDF recebido para tentar novamente.');
+  }
+
+  function discardShared() {
+    setError('');
+    void shared.discard();
+  }
+
+  // Voltar: se havia um PDF recebido à espera e nada foi importado, ele sai da cache agora.
+  function leave() {
+    if (shared.pending && !draft) void shared.discard();
+    if (typeof router.canGoBack === 'function' && !router.canGoBack()) router.replace('/' as never);
+    else router.back();
   }
 
   function checkDraft() {
@@ -267,12 +301,13 @@ export default function ImportPdfScreen() {
 
   return (
     <Screen avoidKeyboard>
-      {button('‹ Voltar', () => router.back(), { offlineOk: true })}
+      {button('‹ Voltar', leave, { offlineOk: true })}
       <Text accessibilityRole="header" style={[s.heading, { color: colors.text }]}>Importar PDF</Text>
       {!!busy && <View accessible accessibilityLiveRegion="polite" style={s.row}>
         <ActivityIndicator color={colors.primary} /><Text style={text}>{busy}</Text>
       </View>}
       {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text}>{error}</Text>}
+      {!error && !!shared.notice && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={text}>{shared.notice.message}</Text>}
       {offline.offline && <OfflineNotice message="importar PDF" />}
       {localOnly && <Text accessibilityRole="alert" style={text}>{READ_ONLY_IMPORT_PDF_TEXT}</Text>}
 
@@ -280,7 +315,7 @@ export default function ImportPdfScreen() {
         <View style={card}>
           <Text accessibilityRole="header" style={title}>Importação concluída</Text>
           <Text style={text}>Salvos: {draft.receipt.saved.length} · Ignorados: {draft.receipt.skippedCount}</Text>
-          {button('Voltar para Finanças', () => router.back(), { primary: true, offlineOk: true })}
+          {button('Voltar para Finanças', leave, { primary: true, offlineOk: true })}
         </View>
       ) : draft ? (
         <>
@@ -332,6 +367,24 @@ export default function ImportPdfScreen() {
             </>
           )}
         </>
+      ) : shared.pending ? (
+        <View style={card}>
+          <Text accessibilityRole="header" style={title}>PDF recebido</Text>
+          <Text style={text}>O arquivo compartilhado já foi carregado no app. Confira se ele é um extrato ou uma fatura e toque em Importar PDF recebido. Você vai revisar os lançamentos e os conflitos antes de confirmar.</Text>
+          <View style={s.row}>
+            {button('Extrato', () => setKind('STATEMENT'), { selected: kind === 'STATEMENT' })}
+            {button('Fatura', () => setKind('CARD_BILL'), { selected: kind === 'CARD_BILL' })}
+          </View>
+          {dateField('Fim do período (se o PDF não informa o ano)', periodEnd, setPeriodEnd, !busy && !needsCheck)}
+          {button('Importar PDF recebido', sendShared, { primary: true })}
+          {button('Descartar PDF recebido', discardShared, { offlineOk: true })}
+        </View>
+      ) : shared.receiving ? (
+        <View style={card}>
+          <View accessible accessibilityLiveRegion="polite" style={s.row}>
+            <ActivityIndicator color={colors.primary} /><Text style={text}>Lendo o PDF recebido…</Text>
+          </View>
+        </View>
       ) : (
         <View style={card}>
           <Text style={text}>Use um PDF com texto selecionável e valores em reais. Limite de 5 MiB e 20 páginas.</Text>

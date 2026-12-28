@@ -17,6 +17,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { useAuth } from '@/core/auth/auth-context';
 import { getLoginFeedback, type LoginFeedback } from '@/core/auth/login-feedback';
 import { useOffline } from '@/core/offline/context';
+import { usePendingSharedPdf } from '@/core/share/pending-pdf-context';
 import { OFFLINE_TITLE, offlineGuidance } from '@/core/offline/messages';
 import { palette, radius } from '@/constants/Colors';
 
@@ -24,13 +25,16 @@ export default function Login() {
   const colors = palette[useColorScheme() ?? 'light'];
   const { accessToken, isRestoring, signIn } = useAuth();
   const offline = useOffline();
+  const shared = usePendingSharedPdf();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<LoginFeedback | null>(null);
 
   if (isRestoring) return null;
-  if (accessToken) return <Redirect href="/" />;
+  // Com um PDF recebido pelo compartilhamento à espera (ou a recusa dele), depois do login o app
+  // retoma a importação em vez de mandar o utilizador caçar o arquivo.
+  if (accessToken) return <Redirect href={shared.pending || shared.notice ? '/import-pdf' : '/'} />;
 
   function updateEmail(value: string) {
     setEmail(value);

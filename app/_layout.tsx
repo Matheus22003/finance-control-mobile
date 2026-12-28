@@ -9,6 +9,7 @@ import { AuthProvider } from '@/core/auth/auth-context';
 import { PushRegistration } from '@/core/notifications/push-registration';
 import { OfflineProvider } from '@/core/offline/offline-context';
 import { RefreshProvider } from '@/core/refresh/refresh-context';
+import { SharedPdfProvider } from '@/core/share/shared-pdf-provider';
 
 SplashScreen.preventAutoHideAsync();
 export { ErrorBoundary } from 'expo-router';
@@ -29,6 +30,7 @@ export default function RootLayout() {
       <RefreshProvider>
         <OfflineProvider>
           <PushRegistration />
+          <SharedPdfProvider>
           <NoticeProvider>
             <Stack screenOptions={{ headerShown: false }}>
               <Stack.Screen name="login" />
@@ -44,6 +46,7 @@ export default function RootLayout() {
               <Stack.Screen name="settings" />
             </Stack>
           </NoticeProvider>
+          </SharedPdfProvider>
         </OfflineProvider>
       </RefreshProvider>
     </AuthProvider>
