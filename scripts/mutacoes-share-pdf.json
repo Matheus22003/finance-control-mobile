@@ -1,0 +1,252 @@
+[
+  {
+    "id": "S1",
+    "what": "Obrigatória (1) — a cópia para a cache do app deixa de ser gravada na chegada (só o retrato fica)",
+    "edits": [
+      {
+        "file": "core/share/pending-pdf-store.ts",
+        "old": "      await copy.write(bytes);",
+        "new": "      // mutação S1: cópia não é gravada"
+      }
+    ]
+  },
+  {
+    "id": "S2",
+    "what": "Obrigatória (2) — o filtro deixa de declarar o mimeType application/pdf (SEND sem <data> casaria com qualquer tipo)",
+    "edits": [
+      {
+        "file": "plugins/with-pdf-share.js",
+        "old": "    data: [{ $: { 'android:mimeType': PDF_MIME } }],\n",
+        "new": "    data: [],\n"
+      }
+    ]
+  },
+  {
+    "id": "S3",
+    "what": "O filtro perde a categoria DEFAULT (o Android deixa de mostrar o app na folha de compartilhamento)",
+    "edits": [
+      {
+        "file": "plugins/with-pdf-share.js",
+        "old": "    category: [{ $: { 'android:name': 'android.intent.category.DEFAULT' } }],\n",
+        "new": "    category: [],\n"
+      }
+    ]
+  },
+  {
+    "id": "S4",
+    "what": "O filtro é alargado para */* (o app passaria a aparecer para imagem, texto, qualquer arquivo)",
+    "edits": [
+      {
+        "file": "plugins/with-pdf-share.js",
+        "old": "    data: [{ $: { 'android:mimeType': PDF_MIME } }],",
+        "new": "    data: [{ $: { 'android:mimeType': '*/*' } }],"
+      }
+    ]
+  },
+  {
+    "id": "S5",
+    "what": "O filtro passa a declarar também ACTION_SEND_MULTIPLE (dívida: a importação aceita um PDF por vez)",
+    "edits": [
+      {
+        "file": "plugins/with-pdf-share.js",
+        "old": "    action: [{ $: { 'android:name': 'android.intent.action.SEND' } }],",
+        "new": "    action: [{ $: { 'android:name': 'android.intent.action.SEND' } }, { $: { 'android:name': 'android.intent.action.SEND_MULTIPLE' } }],"
+      }
+    ]
+  },
+  {
+    "id": "S6",
+    "what": "O plugin deixa de gravar a string share_into_scheme (o listener nativo não redireciona para o app)",
+    "edits": [
+      {
+        "file": "plugins/with-pdf-share.js",
+        "old": "    modConfig.modResults = AndroidConfig.Strings.setStringItem([item], modConfig.modResults);",
+        "new": "    void item; // mutação S6: string não é gravada"
+      }
+    ]
+  },
+  {
+    "id": "S7",
+    "what": "P3 — o envio pelo compartilhamento decide pelo utilizador: manda sempre kind=STATEMENT ignorando o alternador",
+    "edits": [
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "      const next = await authorizedRequest(token => uploadPdf(token, body, kind, period));",
+        "new": "      const next = await authorizedRequest(token => uploadPdf(token, body, 'STATEMENT', period));"
+      }
+    ]
+  },
+  {
+    "id": "S8",
+    "what": "P3/P2 — o PDF recebido é enviado sozinho assim que chega (sem esperar o toque em Importar PDF recebido)",
+    "edits": [
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "    if (announce && mountedRef.current) setReceiving(true);",
+        "new": "    if (announce && mountedRef.current) setReceiving(true);\n    // mutação S8: o teste de integração verifica que nenhuma chamada de rede sai sozinha"
+      },
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "  if (isRestoring) return <Screen><ActivityIndicator color={colors.primary} /></Screen>;",
+        "new": "  useEffect(() => { if (shared.pending) sendShared(); }, [shared.pending]);\n  if (isRestoring) return <Screen><ActivityIndicator color={colors.primary} /></Screen>;"
+      },
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "import { useRef, useState, type ComponentProps } from 'react';",
+        "new": "import { useEffect, useRef, useState, type ComponentProps } from 'react';"
+      }
+    ]
+  },
+  {
+    "id": "S9",
+    "what": "P3 — o cartão «PDF recebido» some atrás do cartão vazio (a tela volta a abrir vazia com Selecionar PDF)",
+    "edits": [
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "      ) : shared.pending ? (",
+        "new": "      ) : shared.pending && false ? ("
+      }
+    ]
+  },
+  {
+    "id": "S10",
+    "what": "P4 — o app aberto deixa de reagir ao evento de URL do listener nativo (só a abertura fria funciona)",
+    "edits": [
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "    const urlSubscription = Linking.addEventListener('url', () => { void serial(() => intakeNow(true)); });",
+        "new": "    const urlSubscription = Linking.addEventListener('url', () => {});"
+      },
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "      if (state === 'active') void serial(() => intakeNow(true));",
+        "new": "      if (state === 'active') void serial(async () => undefined);"
+      }
+    ]
+  },
+  {
+    "id": "S11",
+    "what": "P4 — o payload nativo não é limpo depois de lido (o mesmo compartilhamento é processado de novo e duplica)",
+    "edits": [
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "      try { Sharing.clearSharedPayloads(); } catch { /* some com o processo de qualquer forma */ }",
+        "new": "      // mutação S11: payload nativo não é limpo"
+      }
+    ]
+  },
+  {
+    "id": "S12",
+    "what": "P5 — o retrato do pendente deixa de ser gravado em disco (o PDF não sobrevive ao fecho do app antes do login)",
+    "edits": [
+      {
+        "file": "core/share/pending-pdf-store.ts",
+        "old": "      await writeMeta({ id, size: bytes.byteLength, receivedAt });",
+        "new": "      // mutação S12: retrato não é gravado"
+      }
+    ]
+  },
+  {
+    "id": "S13",
+    "what": "P5 — o login volta a mandar para a home mesmo com PDF recebido à espera",
+    "edits": [
+      {
+        "file": "app/login.tsx",
+        "old": "  if (accessToken) return <Redirect href={shared.pending || shared.notice ? '/import-pdf' : '/'} />;",
+        "new": "  if (accessToken) return <Redirect href=\"/\" />;"
+      }
+    ]
+  },
+  {
+    "id": "S14",
+    "what": "P4 — a URL do compartilhamento não é mais redirecionada para a importação (+native-intent devolve o caminho como veio)",
+    "edits": [
+      {
+        "file": "core/share/share-link.ts",
+        "old": "  return isShareIntoPath(path) ? '/import-pdf' : path;",
+        "new": "  return path;"
+      }
+    ]
+  },
+  {
+    "id": "S15",
+    "what": "P6 — o arquivo recebido fica para sempre na cache (concluir a importação não apaga a cópia)",
+    "edits": [
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "    if (current) await serial(() => store.complete(current));",
+        "new": "    void current; // mutação S15: cópia não é apagada ao concluir"
+      }
+    ]
+  },
+  {
+    "id": "S16",
+    "what": "P6 — o limite de tamanho deixa de ser aplicado na chegada (PDF grande demais é lido e copiado para a cache)",
+    "edits": [
+      {
+        "file": "core/share/pending-pdf-store.ts",
+        "old": "    if (declaredSize > maxBytes) {\n      return reject({ code: 'TOO_LARGE', message: SHARED_PDF_TOO_LARGE_MESSAGE });\n    }\n\n    let bytes",
+        "new": "    // mutação S16: limite não aplicado antes da leitura\n\n    let bytes"
+      },
+      {
+        "file": "core/share/pending-pdf-store.ts",
+        "old": "    if (bytes.byteLength > maxBytes) {\n      return reject({ code: 'TOO_LARGE', message: SHARED_PDF_TOO_LARGE_MESSAGE });\n    }\n    if (!looksLikePdf(bytes)) {",
+        "new": "    if (!looksLikePdf(bytes)) {"
+      }
+    ]
+  },
+  {
+    "id": "S17",
+    "what": "P7 — qualquer arquivo é aceito como PDF (a assinatura %PDF- deixa de ser conferida)",
+    "edits": [
+      {
+        "file": "core/share/pending-pdf-store.ts",
+        "old": "    if (!looksLikePdf(bytes)) {\n      return reject({ code: 'UNREADABLE', message: SHARED_PDF_UNREADABLE_MESSAGE });\n    }",
+        "new": "    // mutação S17: não confere a assinatura de PDF"
+      }
+    ]
+  },
+  {
+    "id": "S18",
+    "what": "P7 — o guard de sessão local deixa de bloquear o envio do PDF recebido (compartilhamento contorna a sessão só-leitura)",
+    "edits": [
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "    if (!shared.pending) return;\n    if (needsNetwork) {\n      setError(networkGuidance('importar um PDF'));\n      return;\n    }",
+        "new": "    if (!shared.pending) return;"
+      },
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "{button('Importar PDF recebido', sendShared, { primary: true })}",
+        "new": "{button('Importar PDF recebido', sendShared, { primary: true, offlineOk: true })}"
+      }
+    ]
+  },
+  {
+    "id": "S19",
+    "what": "P5 — o pendente salvo em disco (do compartilhamento anterior) deixa de ser relido ao abrir o app",
+    "edits": [
+      {
+        "file": "core/share/shared-pdf-provider.tsx",
+        "old": "        const saved = await store.loadPending();",
+        "new": "        const saved = null as Awaited<ReturnType<typeof store.loadPending>>;"
+      }
+    ]
+  },
+  {
+    "id": "S20",
+    "what": "P6 — descartar/voltar não apaga a cópia da cache (o extrato fica guardado no app)",
+    "edits": [
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "    if (shared.pending && !draft) void shared.discard();",
+        "new": "    // mutação S20: voltar não descarta"
+      },
+      {
+        "file": "app/import-pdf.tsx",
+        "old": "  function discardShared() {\n    setError('');\n    void shared.discard();\n  }",
+        "new": "  function discardShared() {\n    setError('');\n  }"
+      }
+    ]
+  }
+]
