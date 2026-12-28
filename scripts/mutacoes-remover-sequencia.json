@@ -1,0 +1,117 @@
+[
+  {
+    "id": "H1",
+    "what": "Toque absorvido rearma a janela (absorção sem limite enquanto o utilizador insiste, como no fusível antigo)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    const guard = heirGuardsRef.current.get(id);\n    if (guard && now < guard.until) {\n      heirGuardsRef.current.delete(id);\n      discreetNotice.show(",
+        "new": "    const guard = heirGuardsRef.current.get(id);\n    if (guard && now < guard.until) {\n      guard.until = now + HEIR_GUARD_MS;\n      discreetNotice.show("
+      }
+    ]
+  },
+  {
+    "id": "H2",
+    "what": "Absorção em silêncio: some o aviso discreto (o toque é descartado sem a tela mostrar nada)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "      heirGuardsRef.current.delete(id);\n      discreetNotice.show(\n        'Toque em Remover de novo',\n        `${row.entry.description} subiu para o lugar do lançamento que saiu e não foi removido, para evitar um toque por engano. Toque em Remover de novo para removê-lo.`,\n      );\n      return;",
+        "new": "      heirGuardsRef.current.delete(id);\n      return;"
+      }
+    ]
+  },
+  {
+    "id": "H3",
+    "what": "A guarda da herdeira não cai no toque absorvido (o toque seguinte em vez de remover volta a ser absorvido)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    if (guard && now < guard.until) {\n      heirGuardsRef.current.delete(id);\n      discreetNotice.show(",
+        "new": "    if (guard && now < guard.until) {\n      discreetNotice.show("
+      }
+    ]
+  },
+  {
+    "id": "H4",
+    "what": "Guarda deixa de olhar o relógio: qualquer toque na herdeira é absorvido uma vez, mesmo muito depois (a guarda nunca expira)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    if (guard && now < guard.until) {",
+        "new": "    if (guard) {"
+      }
+    ]
+  },
+  {
+    "id": "H5",
+    "what": "Guarda armada na própria linha removida em vez da que sobe: a herdeira fica sem guarda e o toque fantasma remove o vizinho",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    const heir = at >= 0 ? visible[at + 1] : undefined;",
+        "new": "    const heir = at >= 0 ? visible[at] : undefined;"
+      }
+    ]
+  },
+  {
+    "id": "H6",
+    "what": "Sem guarda nenhuma: o toque fantasma na linha que subiu deixa de ser absorvido (o vizinho sai por acidente)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    if (heir) heirGuardsRef.current.set(heir.id, { fromId: id, until: now + HEIR_GUARD_MS });",
+        "new": "    if (heir) heirGuardsRef.current.clear();"
+      }
+    ]
+  },
+  {
+    "id": "H7",
+    "what": "Falha não desarma a guarda: a herdeira de uma remoção que falhou fica absorvida à toa",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    for (const [heirId, guard] of [...heirGuardsRef.current]) if (guard.fromId === fromId) heirGuardsRef.current.delete(heirId);",
+        "new": "    for (const [heirId, guard] of [...heirGuardsRef.current]) if (guard.fromId === fromId) heirGuardsRef.current.get(heirId);"
+      }
+    ]
+  },
+  {
+    "id": "H8",
+    "what": "Troca de mês não limpa a guarda: a herdeira do mês anterior continua absorvida no mês novo",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "  useEffect(() => { heirGuardsRef.current.clear(); }, [selectedMonth]);",
+        "new": "  useEffect(() => { void selectedMonth; }, [selectedMonth]);"
+      }
+    ]
+  },
+  {
+    "id": "H9",
+    "what": "Volta a protecção por coordenada sem identidade: o toque na linha que subiu é absorvido por janela de 700 ms com rearme silencioso (o defeito do fusível)",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    const guard = heirGuardsRef.current.get(id);\n    if (guard && now < guard.until) {\n      heirGuardsRef.current.delete(id);\n      discreetNotice.show(\n        'Toque em Remover de novo',\n        `${row.entry.description} subiu para o lugar do lançamento que saiu e não foi removido, para evitar um toque por engano. Toque em Remover de novo para removê-lo.`,\n      );\n      return;\n    }",
+        "new": "    const guard = heirGuardsRef.current.get(id);\n    if (guard) {\n      guard.until = now + 700;\n      return;\n    }"
+      },
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    if (heir) heirGuardsRef.current.set(heir.id, { fromId: id, until: now + HEIR_GUARD_MS });",
+        "new": "    if (heir) heirGuardsRef.current.set(heir.id, { fromId: id, until: now + 700 });"
+      }
+    ]
+  },
+  {
+    "id": "H10",
+    "what": "Guarda também para a linha de baixo (duas herdeiras por remoção): uma linha que não subiu passa a ser absorvida à toa",
+    "edits": [
+      {
+        "file": "app/(tabs)/finances.tsx",
+        "old": "    if (heir) heirGuardsRef.current.set(heir.id, { fromId: id, until: now + HEIR_GUARD_MS });",
+        "new": "    if (heir) heirGuardsRef.current.set(heir.id, { fromId: id, until: now + HEIR_GUARD_MS });\n    const second = at >= 0 ? visible[at + 2] : undefined;\n    if (second) heirGuardsRef.current.set(second.id, { fromId: id, until: now + HEIR_GUARD_MS });"
+      }
+    ]
+  }
+]
