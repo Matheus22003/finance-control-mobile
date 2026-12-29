@@ -42,6 +42,12 @@ type ScreenProps = PropsWithChildren<{
   keyboardDismissMode?: ScrollViewProps['keyboardDismissMode'];
   /** Ação fixa no rodapé, fora da área que rola: com avoidKeyboard ela fica logo acima do teclado. */
   footer?: ReactNode;
+  /**
+   * Camada sobreposta à tela (posição absoluta, `pointerEvents="box-none"`): irmã do ScrollView,
+   * fora do que rola e fora do fluxo do conteúdo. Abrir ou fechar não mexe em nada do que está por
+   * baixo (o layout e o scroll ficam como estão).
+   */
+  overlay?: ReactNode;
 }>;
 
 export function Screen({
@@ -51,6 +57,7 @@ export function Screen({
   keyboardShouldPersistTaps = 'handled',
   keyboardDismissMode = 'none',
   footer,
+  overlay,
 }: ScreenProps) {
   const colors = palette[useColorScheme() ?? 'light'];
   const insets = useSafeAreaInsets();
@@ -83,6 +90,8 @@ export function Screen({
           // segue só para o topo: as telas sem rodapé não mudam.
           <View style={[styles.footer, { paddingBottom: FOOTER_PADDING_BOTTOM + footerInset }]}>{footer}</View>
         ) : null}
+        {/* Camada sobreposta: fora do ScrollView, não entra no layout nem no que rola. */}
+        {overlay ?? null}
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
