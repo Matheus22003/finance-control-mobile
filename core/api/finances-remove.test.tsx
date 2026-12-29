@@ -47,6 +47,7 @@ vi.mock('react-native', async () => {
     Modal: host('Modal'),
     Pressable: host('Pressable'),
     RefreshControl: host('RefreshControl'),
+    ScrollView: host('ScrollView'),
     StyleSheet: { create: (styles: Record<string, unknown>) => styles },
     Text: host('Text'),
     TextInput: host('TextInput'),
@@ -57,11 +58,15 @@ vi.mock('react-native', async () => {
 vi.mock('expo-router', () => ({
   router: { push: testState.push },
 }));
+vi.mock('expo-symbols', async () => {
+  const React = await import('react');
+  return { SymbolView: (props: { [key: string]: unknown }) => React.createElement('SymbolView', props) };
+});
 vi.mock('@/components/Screen', async () => {
   const React = await import('react');
   return {
-    Screen: ({ children, refreshControl }: { children?: ReactNode; refreshControl?: ReactNode }) =>
-      React.createElement('Screen', null, refreshControl, children),
+    Screen: ({ children, refreshControl, overlay }: { children?: ReactNode; refreshControl?: ReactNode; overlay?: ReactNode }) =>
+      React.createElement('Screen', null, refreshControl, children, overlay),
   };
 });
 vi.mock('@/components/useColorScheme', () => ({ useColorScheme: () => 'light' }));
@@ -364,6 +369,37 @@ function textOfListWithout(root: Root): string {
   return listText(root);
 }
 
+/** Ícone discreto de Pendências no cabeçalho (ausente quando não há pendência visível). */
+function pendenciasIcon(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.props.testID === 'pendencias-icone', { includeSelf: true })[0] ?? null;
+}
+/** Rótulo acessível do ícone («Pendências (n)»): o mesmo número que a lista entrega ao toque. */
+function pendenciasIconLabel(root: Root): string | null {
+  return pendenciasIcon(root)?.props.accessibilityLabel ?? null;
+}
+/** Lista de Pendências aberta pelo ícone (camada sobreposta), ou null quando fechada. */
+function pendenciasSheet(root: Root): TestInstance | null {
+  return root.container.queryAll(instance => instance.props.testID === 'pendencias-lista', { includeSelf: true })[0] ?? null;
+}
+/** Texto da lista de Pendências aberta, na ordem em que foi desenhado (vazio quando fechada). */
+function pendenciasText(root: Root): string {
+  const sheet = pendenciasSheet(root);
+  return sheet ? sheet.queryAll(instance => instance.type === 'Text', { includeSelf: true }).map(getTextContent).join(' | ').replace(/\u00a0/g, ' ') : '';
+}
+/** Toca no ícone do cabeçalho: a lista de Pendências abre (o mesmo gesto que a pessoa faz). */
+async function openPendencias(root: Root) {
+  const icon = pendenciasIcon(root);
+  if (!icon) throw new Error('Expected the Pendências icon in the header');
+  await act(async () => {
+    icon.props.onPress?.();
+    await flushMicrotasks();
+  });
+}
+/** Fecha a lista pelo botão visível «Fechar pendências». */
+async function closePendencias(root: Root) {
+  await press(root, 'Fechar pendências');
+}
+
 function localCreate(overrides: Partial<Extract<OfflineItem, { op: 'create' }>> = {}): OfflineItem {
   return {
     op: 'create',
@@ -507,12 +543,18 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     // Enquanto está na fila: a linha não volta e o total já está só com o que ficou.
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
-    // UX-006: envio online a correr bem não mostra o cartão; ele só aparece passado o limite.
+    // UX-006: envio online a correr bem não mostra o ícone; ele só aparece passado o limite.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
-    expect(getAllText(root)).toContain('Pendências (1)');
-    expect(getAllText(root)).toContain('Remover: Mercado ficticio');
-    expect(getAllText(root)).toContain('aguardando sincronizar');
+    // O contador do ícone diz 1; a lista só mostra o conteúdo depois do toque.
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    expect(pendenciasSheet(root)).toBeNull();
+    expect(getAllText(root)).not.toContain('Remover: Mercado ficticio');
+    await openPendencias(root);
+    expect(pendenciasText(root)).toContain('Remover: Mercado ficticio');
+    expect(pendenciasText(root)).toContain('aguardando sincronizar');
+    await closePendencias(root);
     // A lista não duplica o item em Pendências: o nome do lançamento aparece na linha das
     // Pendências ("Remover: Mercado ficticio"), não como linha ativa do mês.
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
@@ -523,10 +565,11 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       await flushMicrotasks();
     });
     // Apareceu só por demora: cumpre a permanência mínima e só depois some de uma vez.
-    expect(getAllText(root)).toContain('Pendências (1)');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); await flushMicrotasks(); });
     expect(getAllText(root)).not.toContain('Mercado ficticio');
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIcon(root)).toBeNull();
     expect(getAllText(root)).toContain('Onibus ficticio');
     expect(getAllText(root)).toContain('R$ 10,00');
     expect(removeButtons(root)).toHaveLength(1);
@@ -558,8 +601,13 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     expect(getAllText(root)).toContain('R$ 133,45');
     expect(getAllText(root)).not.toContain('Removendo…');
     expect(getAllText(root)).not.toContain('Removido');
-    expect(getAllText(root)).toContain('Pendências (1)');
-    expect(getAllText(root)).toContain('Tentar de novo');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    // A lista está fechada: as ações só existem depois do toque no ícone.
+    expect(pendenciasSheet(root)).toBeNull();
+    expect(pressables(root, 'Tentar de novo: Remover: Mercado ficticio')).toHaveLength(0);
+    await openPendencias(root);
+    expect(pendenciasText(root)).toContain('Tentar de novo');
+    await closePendencias(root);
     // A linha com falha não oferece Editar/Remover na lista: as ações ficam nas Pendências.
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
     expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
@@ -798,8 +846,9 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     expect(testState.offline.removeEntry).toHaveBeenCalledTimes(2);
     // UX-006: envio online a correr bem, cartão oculto até ao limite declarado.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
-    expect(getAllText(root)).toContain('Pendências (2)');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (2)');
 
     await act(async () => {
       deleteDeferred!.resolve('done');
@@ -1098,8 +1147,9 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
       // Cada item tem o seu pedido e as pendências mostram os dois (passado o limite do envio, UX-006).
       expect(testState.offline.removeEntry).toHaveBeenCalledTimes(2);
       expect(getAllText(root)).not.toContain('Pendências');
+      expect(pendenciasIconLabel(root)).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
-      expect(getAllText(root)).toContain('Pendências (2)');
+      expect(pendenciasIconLabel(root)).toBe('Pendências (2)');
 
       await act(async () => {
         deleteDeferred!.resolve('done');
@@ -1447,80 +1497,72 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
     });
   });
 
-    it('renders Pendencias right after the hero, before the month list, so the size of the list never pushes the card off screen; all info and actions stay', async () => {
-      // A tela é um empilhamento vertical de blocos (filhos diretos de Screen). O cartão de
-      // Pendências fica entre o "Importar PDF" e o título "Lançamentos do mês": assim o tamanho da
-      // lista do mês nunca o empurra para fora do ecrã (defeito (ii) da U6-3, medido no M30 com 3
-      // linhas: cabeçalho a y=1843, fora do fundo). Com 0 pendências nada muda; com 1 ou N é o
-      // mesmo bloco, no mesmo lugar, e as linhas do mês continuam nas mesmas coordenadas.
+    it('keeps the month list exactly where it was: Pendências is a discreet icon in the header row (no big card pushing the list) and the tap opens the list with all info and actions', async () => {
+      // Pedido do Matheus (b27): o cartão grande de Pendências saiu do fluxo. O que existe é um ícone
+      // discreto no canto superior direito, na MESMA linha do Brand (que já existia), com contador.
+      // Com pendências, o empilhamento do ecrã (filhos diretos de Screen, fora a camada sobreposta
+      // da lista aberta) tem os mesmos blocos, nos mesmos lugares; as linhas do mês são idênticas
+      // às de zero pendências; o texto do ecrã só ganha o número do contador dentro do cabeçalho.
+      // A lista abre por cima, ao toque, com tudo o que o cartão antigo mostrava. O y do primeiro
+      // lançamento (0 px entre sem e com pendência) é medido no M30 pelo QA Executor.
       const kids = (root: Root): TestInstance[] => root.container
         .queryAll(instance => instance.type === 'Screen', { includeSelf: true })[0]!
-        .children.filter((child): child is TestInstance => typeof child !== 'string');
-      const texts = (root: Root): string[] => getAllText(root).split(' | ');
-      /** Tudo o que é desenhado até o cartão da lista (inclusive), em ordem, sem o cartão de Pendências. */
-      const aboveAndList = (root: Root): string[] => {
-        const out: string[] = [];
-        let insideCard = false;
-        for (const part of texts(root)) {
-          if (part.includes('Orçamento mensal')) break;
-          if (part.startsWith('Pendências (')) { insideCard = true; continue; }
-          if (insideCard) {
-            // O cartão termina quando chega o título da lista (o único bloco que vem depois dele).
-            if (part === 'Lançamentos do mês') insideCard = false;
-            else continue;
-          }
-          out.push(part);
-        }
-        return out;
+        .children.filter((child): child is TestInstance => typeof child !== 'string' && child != null && child.type !== 'RefreshControl' && child.props.testID !== 'pendencias-lista' && child.props.pointerEvents !== 'box-none');
+      const plain = (node: TestInstance): string => getTextContent(node).replace(/\u00a0/g, ' ');
+      /** Texto do ecrã em ordem, do topo até à lista do mês (inclusive), sem o número do contador que vive no ícone do cabeçalho. */
+      const textsWithoutCounter = (root: Root): string[] => {
+        const parts = getAllText(root).split(' | ');
+        const cut = parts.findIndex(part => part.includes('Orçamento mensal'));
+        const visible = cut < 0 ? parts : parts.slice(0, cut);
+        return visible.filter((part, index) => !(index > 0 && visible[index - 1] === 'Control' && /^\d+$/.test(part)));
       };
-      /** Posição no empilhamento do hero, do cartão da lista e do cartão de Pendências (pelos filhos diretos de Screen). */
+      /** Posição no empilhamento do cabeçalho, do hero e do cartão da lista (pelos filhos diretos de Screen). */
       const stack = (root: Root) => {
         const list = kids(root);
-        const plain = (node: TestInstance) => getTextContent(node).replace(/\u00a0/g, ' ');
         const title = list.findIndex(node => plain(node) === 'Lançamentos do mês');
         return {
           size: list.length,
+          header: plain(list[0]!),
           hero: list.findIndex(node => node.type === 'View' && plain(node).includes('Despesas registradas no mês')),
           // O cartão da lista é o irmão logo depois do título "Lançamentos do mês".
           list: title + 1,
-          pending: list.findIndex(node => node.props.testID === 'pendencias'),
-          pendingText: list.findIndex(node => plain(node).startsWith('Pendências (')),
+          // Nenhum bloco de cartão de Pendências no fluxo: o antigo testID não existe em lugar nenhum.
+          pending: list.findIndex(node => node.props.testID === 'pendencias' || plain(node).startsWith('Pendências (')),
           // Tipos e textos dos blocos até o título da lista (topo, hero, Importar PDF, título).
           before: list.slice(0, title + 1).map(node => String(node.type) + '|' + plain(node)),
         };
       };
       /** Filhos diretos do cartão da lista (as linhas do mês, ou a mensagem de lista vazia). */
-      const listCard = (root: Root): TestInstance => {
-        const list = kids(root);
-        const title = list.findIndex(node => getTextContent(node).replace(/\u00a0/g, ' ') === 'Lançamentos do mês');
-        return list[title + 1]!;
-      };
+      const listCard = (root: Root): TestInstance => kids(root)[stack(root).list]!;
       const monthRows = (root: Root): string[] => listCard(root).children
-        .filter((child): child is TestInstance => typeof child !== 'string')
-        .map(child => getTextContent(child).replace(/\u00a0/g, ' '));
+        .filter((child): child is TestInstance => typeof child !== 'string' && child != null)
+        .map(child => plain(child));
 
       const root = await renderScreen();
       const without = stack(root);
+      expect(without.header).toBe('FinanceControl');
       expect(without.hero).toBeGreaterThanOrEqual(0);
       expect(without.list).toBeGreaterThan(without.hero);
       expect(without.pending).toBe(-1);
-      expect(without.pendingText).toBe(-1);
-      const baseline = aboveAndList(root);
+      // 0 pendências: nenhum ícone, nenhum contador, nenhum texto de Pendências no ecrã.
+      expect(pendenciasIcon(root)).toBeNull();
+      expect(getAllText(root)).not.toContain('Pendências');
       // 0 pendências: topo + hero + Importar PDF + título + as duas linhas do mês, nesta ordem.
-      expect(baseline).toEqual([
+      expect(textsWithoutCounter(root)).toEqual([
         'Finance', 'Control', 'Finanças', 'Lançamentos, orçamento, metas e projeções.',
         'Despesas registradas no mês', 'R$ 133,45', '‹', formatMonth(localMonth()), '›', 'Importar PDF',
         'Lançamentos do mês',
         'Mercado ficticio', '24/12/2026 · Alimentação', '− R$ 123,45', 'Editar', 'Remover',
         'Onibus ficticio', '23/12/2026 · Transporte', '− R$ 10,00', 'Editar', 'Remover',
       ]);
+      const baseline = textsWithoutCounter(root);
       const rowsWithout = monthRows(root);
       expect(rowsWithout).toEqual([
         'Mercado ficticio24/12/2026 · Alimentação− R$ 123,45EditarRemover',
         'Onibus ficticio23/12/2026 · Transporte− R$ 10,00EditarRemover',
       ]);
 
-      // 1 pendência que não altera o mês (criação local de outro mês): entra depois do cartão da lista.
+      // 1 pendência que não altera o mês (criação local de outro mês).
       const nextMonthCreate = localCreate({
         id: 'local:2',
         payload: { description: 'Viagem ficticia', amount: 300, transactionDate: `${shiftMonth(localMonth(), 1)}-10`, category: 'LEISURE' },
@@ -1529,34 +1571,47 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
         setOffline({ items: [nextMonthCreate] });
         await flushMicrotasks();
       });
-      // UX-006: envio online a correr bem, cartão oculto até ao limite declarado.
+      // UX-006: envio online a correr bem, ícone oculto até ao limite declarado.
       expect(getAllText(root)).not.toContain('Pendências');
+      expect(pendenciasIconLabel(root)).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       const one = stack(root);
-      // O único bloco novo no empilhamento é o cartão de Pendências, entre o "Importar PDF" e o
-      // título da lista: o hero não se move e nada entra dentro do cartão da lista.
+      // Nenhum bloco novo no empilhamento: o hero, a lista e o resto ficam nos mesmos índices.
+      expect(one.size).toBe(without.size);
       expect(one.hero).toBe(without.hero);
-      // O cartão entra entre o Importar PDF e o título da lista: a lista desce um lugar no
-      // empilhamento, e é isso que impede o bloco de ser empurrado para fora do ecrã.
-      expect(one.list).toBe(without.list + 1);
-      // O cartão entra logo a seguir ao "Importar PDF" (sem lista vazia, índice 5) e a lista desce
-      // um lugar: é o mesmo bloco com 1 e com N pendências, e nunca abaixo do cartão da lista.
-      expect(one.pending).toBe(without.list - 1);
-      expect(one.before[one.pending]).toContain('Pendências (1)');
-      expect(one.pendingText).toBe(without.list - 1);
-      expect(one.size).toBe(without.size + 1);
-      expect(aboveAndList(root)).toEqual(baseline);
-      // A linha do mês é renderizada exatamente igual à de 0 pendências: o cartão de Pendências não
-      // é filho dela nem ocupa lugar dentro do cartão da lista.
+      expect(one.list).toBe(without.list);
+      expect(one.pending).toBe(-1);
+      // Os blocos até ao título são os mesmos, exceto o primeiro (o cabeçalho ganha o ícone com o contador).
+      expect(one.before.slice(1)).toEqual(without.before.slice(1));
+      expect(without.before[0]).toBe('View|FinanceControl');
+      expect(one.before[0]).toBe('View|FinanceControl1');
+      // O contador diz 1 e o ícone está DENTRO da linha do cabeçalho que já existia.
+      expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+      expect(pendenciasIcon(root)!.parent).toBe(kids(root)[0]);
+      // Fora o número do contador, o texto do ecrã é exatamente o mesmo de 0 pendências.
+      expect(textsWithoutCounter(root)).toEqual(baseline);
+      // As linhas do mês são renderizadas exatamente iguais às de 0 pendências: elas não se movem.
       expect(monthRows(root)).toEqual(rowsWithout);
-      let text = getAllText(root);
-      expect(text).toContain('Pendências (1)');
-      expect(text.indexOf('Pendências (1)')).toBeGreaterThan(text.indexOf('Importar PDF'));
-      expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
+      // A lista está fechada: nada do conteúdo dela está no ecrã antes do toque.
+      expect(pendenciasSheet(root)).toBeNull();
+      expect(getAllText(root)).not.toContain('Viagem ficticia');
+      // O toque no ícone abre a lista com o item e o seu estado.
+      await openPendencias(root);
+      let pend = pendenciasText(root);
+      expect(pend).toContain('Pendências (1)');
+      expect(pend).toContain('Viagem ficticia');
+      expect(pend).toContain('Despesa · R$ 300,00 · ');
+      expect(pend).toContain('aguardando sincronizar');
+      // Abrir a lista não muda o empilhamento nem as linhas por baixo.
+      expect(monthRows(root)).toEqual(rowsWithout);
+      expect(stack(root).hero).toBe(without.hero);
+      await closePendencias(root);
+      expect(pendenciasSheet(root)).toBeNull();
 
       // N pendências (3): uma criação de outro mês, uma remoção que falhou e uma em conflito.
-      // Nenhuma tira linha do mês. Os três estados (aguardando, não sincronizou, conflito) e as
-      // três ações (Tentar de novo, Descartar, Resolver conflito) continuam nas Pendências.
+      // Nenhuma tira linha do mês nem muda o empilhamento. Os três estados (aguardando, não
+      // sincronizou, conflito) e as três ações (Tentar de novo, Descartar, Resolver conflito)
+      // continuam na lista que o ícone abre.
       const remoteFailed = pendingDelete({
         id: 'delete:2', serverId: 'expense-remoto', summary: { description: 'Remoto ficticio', amount: 55, transactionDate: '2026-11-20' },
         status: 'failed', attempts: 4, error: 'O servidor recusou a remoção.', errorKind: 'terminal',
@@ -1571,49 +1626,56 @@ describe('discreet removal: immediate exit, invisible per-item protection, failu
         await flushMicrotasks();
       });
       const many = stack(root);
+      expect(many.header).toBe('FinanceControl3');
       expect(many.hero).toBe(without.hero);
-      expect(many.list).toBe(without.list + 1);
-      expect(many.pending).toBe(without.list - 1);
-      expect(many.pendingText).toBe(without.list - 1);
-      // N pendências continuam sendo UM bloco (o cartão), no mesmo lugar. Os outros filhos a mais
-      // ficam todos no fim da tela, depois do orçamento:
-      // o diálogo de conflito (abre sozinho quando a remoção em conflito chega) e o aviso único
-      // do design system para a remoção que falhou (nomeia o lançamento). Nenhum deles entra na
-      // lista nem acima dela: são Modais sobrepostos, fora do empilhamento do mês.
-      expect(many.size).toBe(without.size + 3);
+      expect(many.list).toBe(without.list);
+      expect(many.pending).toBe(-1);
+      expect(many.before.slice(1)).toEqual(without.before.slice(1));
+      // N pendências continuam sendo UM ícone na linha do cabeçalho, sem bloco novo. Os outros filhos
+      // a mais ficam todos no fim da tela, depois do orçamento: o diálogo de conflito (abre sozinho
+      // quando a remoção em conflito chega) e o aviso único do design system para a remoção que
+      // falhou (nomeia o lançamento). Nenhum deles entra na lista nem acima dela.
+      expect(many.size).toBe(without.size + 2);
       const tail = kids(root).slice(-2);
       expect(tail.map(node => String(node.type))).toEqual(['Modal', 'Modal']);
       expect(getTextContent(tail[0]!)).toContain('Remoção em conflito');
       expect(getTextContent(tail[1]!)).toContain('Não foi possível remover o lançamento');
       expect(getTextContent(tail[1]!)).toContain('Remoto ficticio: O servidor recusou a remoção.');
       expect(testState.alert).not.toHaveBeenCalled();
-      expect(aboveAndList(root)).toEqual(baseline);
+      // Fora o contador, o texto do ecrã (com a lista fechada) é o mesmo de 0 pendências.
+      expect(textsWithoutCounter(root)).toEqual(baseline);
       expect(monthRows(root)).toEqual(rowsWithout);
-      text = getAllText(root);
-      expect(text).toContain('Pendências (3)');
-      expect(text).toContain('Viagem ficticia');
-      expect(text).toContain('aguardando sincronizar');
-      expect(text).toContain('Remover: Remoto ficticio');
-      expect(text).toContain('Remover: Conflito ficticio');
-      expect(text).toContain('não sincronizou');
-      expect(text).toContain('conflito');
-      expect(text).toContain('O servidor recusou a remoção.');
+      expect(getAllText(root)).toContain('R$ 133,45');
+      expect(pendenciasIconLabel(root)).toBe('Pendências (3)');
+      // A lista abre com o toque no ícone e traz os três itens, os estados e as ações.
+      await openPendencias(root);
+      pend = pendenciasText(root);
+      expect(pend).toContain('Pendências (3)');
+      expect(pend).toContain('Viagem ficticia');
+      expect(pend).toContain('aguardando sincronizar');
+      expect(pend).toContain('Remover: Remoto ficticio');
+      expect(pend).toContain('Remover: Conflito ficticio');
+      expect(pend).toContain('não sincronizou');
+      expect(pend).toContain('conflito');
+      expect(pend).toContain('O servidor recusou a remoção.');
       expect(pressables(root, 'Tentar de novo: Remover: Remoto ficticio')).toHaveLength(1);
       expect(pressables(root, 'Descartar: Remover: Remoto ficticio')).toHaveLength(1);
       expect(pressables(root, 'Resolver conflito: Remover: Conflito ficticio')).toHaveLength(1);
-      expect(text).toContain('R$ 133,45');
-      // De volta a 0 pendências, a tela é exatamente a de antes.
+      await closePendencias(root);
+      // De volta a 0 pendências, a tela é exatamente a de antes, e o ícone some sozinho.
       await act(async () => {
         setOffline({ items: [], online: true });
         await flushMicrotasks();
       });
       const cleared = stack(root);
+      expect(cleared.header).toBe('FinanceControl');
       expect(cleared.hero).toBe(without.hero);
       expect(cleared.list).toBe(without.list);
       expect(cleared.before).toEqual(without.before);
       expect(cleared.pending).toBe(-1);
-      expect(cleared.pendingText).toBe(-1);
-      expect(aboveAndList(root)).toEqual(baseline);
+      expect(pendenciasIcon(root)).toBeNull();
+      expect(textsWithoutCounter(root)).toEqual(baseline);
+      expect(monthRows(root)).toEqual(rowsWithout);
     });
 
     it('keeps the month arrows, Editar and Importar PDF working while a removal is in flight: switching months clears the heir guard so the other month list is free at once', async () => {
@@ -2066,23 +2128,29 @@ describe('finances list with the offline queue', () => {
       { description: 'Mercado ficticio', amount: 123.45, transactionDate: '2026-12-24' },
       '2026-12-24T10:00:00Z',
     );
-    // Saída imediata da lista e do total; o item vive só nas Pendências (abaixo da lista).
+    // Saída imediata da lista e do total; o item vive só nas Pendências, atrás do ícone do topo.
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
-    // UX-006: envio online a correr bem não mostra o cartão; passado o limite declarado, mostra.
+    // UX-006: envio online a correr bem não mostra o ícone; passado o limite declarado, mostra.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     let text = getAllText(root);
-    expect(text).toContain('Pendências (1)');
-    expect(text).toContain('Remover: Mercado ficticio');
-    expect(text).toContain('aguardando sincronizar');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    // O ícone é discreto: o contador é o número no ícone, não texto solto no corpo da tela.
+    expect(text).not.toContain('Pendências');
     expect(text).toContain(money(10));
     expect(text).not.toContain(money(133.45));
     expect(text).not.toContain('Removido');
     expect(text).not.toContain('Removendo…');
-    // Pendências fica antes da lista de lançamentos: com a lista longa não sai do ecrã.
-    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Lançamentos do mês'));
-    expect(text.indexOf('Pendências (1)')).toBeLessThan(text.indexOf('Orçamento mensal'));
+    // O ícone fica no cabeçalho, acima do hero e da lista: não há cartão entre o Importar PDF e a lista.
+    await openPendencias(root);
+    let pend = pendenciasText(root);
+    expect(pend).toContain('Remover: Mercado ficticio');
+    expect(pend).toContain('aguardando sincronizar');
+    await closePendencias(root);
+    expect(text.indexOf('Importar PDF')).toBeLessThan(text.indexOf('Lançamentos do mês'));
+    expect(text.indexOf('Importar PDF')).toBeLessThan(text.indexOf('Orçamento mensal'));
     // Nenhum botão travado: o vizinho continua visual e semanticamente normal e é removível.
     const neighbor = pressables(root, 'Remover Onibus ficticio')[0]!;
     expect(neighbor.props.disabled).toBeUndefined();
@@ -2100,9 +2168,12 @@ describe('finances list with the offline queue', () => {
     expect(text).toContain(money(10));
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(textOfListWithout(root)).toContain('Onibus ficticio | 23/12/2026 · Transporte | − R$ 10,00');
-    expect(text.split('Remover: Mercado ficticio').length - 1).toBe(1);
+    await openPendencias(root);
+    pend = pendenciasText(root);
+    expect(pend.split('Remover: Mercado ficticio').length - 1).toBe(1);
+    await closePendencias(root);
 
-    // O servidor confirma e a remoção some da fila: as Pendências somem e nada volta para a lista.
+    // O servidor confirma e a remoção some da fila: o ícone some e nada volta para a lista.
     await act(async () => {
       setOffline({ items: [] });
       await flushMicrotasks();
@@ -2111,6 +2182,7 @@ describe('finances list with the offline queue', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); await flushMicrotasks(); });
     text = getAllText(root);
     expect(text).not.toContain('Pendências');
+    expect(pendenciasIcon(root)).toBeNull();
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(textOfListWithout(root)).toContain('Onibus ficticio');
     expect(text).toContain(money(10));
@@ -2125,14 +2197,21 @@ describe('finances list with the offline queue', () => {
   it('shows a removal in flight only in Pendencias (enviando) and never as an active row of the list or of the total', async () => {
     setOffline({ items: [pendingDelete({ status: 'sending' })] });
     const root = await renderScreen();
-    // UX-006: online e a correr bem, o cartão fica oculto até ao limite declarado.
+    // UX-006: online e a correr bem, o ícone fica oculto até ao limite declarado.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
-    expect(text).toContain('Pendências (1)');
-    expect(text).toContain('enviando');
-    expect(text).not.toContain('Tentar de novo');
-    expect(text).not.toContain('Descartar');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    expect(text).not.toContain('Pendências');
+    await openPendencias(root);
+    const pend = pendenciasText(root);
+    expect(pend).toContain('Remover: Mercado ficticio');
+    expect(pend).toContain('enviando');
+    expect(pend).not.toContain('Tentar de novo');
+    expect(pend).not.toContain('Descartar');
+    await closePendencias(root);
+    expect(text).not.toContain('enviando');
     expect(textOfListWithout(root)).toContain('Onibus ficticio');
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(text).toContain(money(10));
@@ -2169,11 +2248,13 @@ describe('finances list with the offline queue', () => {
       await flushMicrotasks();
     });
     expect(testState.offline.removeEntry).toHaveBeenCalledOnce();
-    // UX-006: o item entrou na fila agora e está a correr bem; o cartão só aparece passado o limite.
+    // UX-006: o item entrou na fila agora e está a correr bem; o ícone só aparece passado o limite.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
-    expect(text).toContain('Pendências (1)');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    expect(text).not.toContain('Pendências');
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
     expect(text).toContain(money(10));
     expect(text).not.toContain(money(133.45));
@@ -2200,19 +2281,18 @@ describe('finances list with the offline queue', () => {
     });
 
     let text = getAllText(root);
-    expect(text).toContain('Pendências (1)');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
     expect(text).toContain('Mercado ficticio');
     expect(text).toContain('não sincronizou');
-    expect(text).toContain('Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
+    // O motivo e as ações ficam na lista de Pendências, que só aparece ao tocar no ícone (aqui só o aviso está aberto).
+    expect(pendenciasSheet(root)).toBeNull();
     expect(text).toContain(money(133.45));
     expect(text).not.toContain('Removido');
     expectRemovalNotice(root, 'Mercado ficticio: Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
-    // Na lista, a linha com falha não oferece Editar nem Remover de novo; as ações ficam nas Pendências.
+    // Na lista do mês, a linha com falha não oferece Editar nem Remover de novo; as ações ficam nas Pendências.
     expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
     expect(pressables(root, 'Editar Onibus ficticio')).toHaveLength(1);
-    expect(pressables(root, 'Tentar de novo: Remover: Mercado ficticio')).toHaveLength(1);
-    expect(pressables(root, 'Descartar: Remover: Mercado ficticio')).toHaveLength(1);
 
     // Fechado o aviso, re-renderizar com a mesma falha não abre outro aviso.
     await press(root, 'Entendi');
@@ -2223,6 +2303,16 @@ describe('finances list with the offline queue', () => {
     });
     expect(testState.alert).not.toHaveBeenCalled();
     expect(noticeDialog(root)).toBeNull();
+
+    // O toque no ícone abre a lista: lá estão o motivo e as duas ações.
+    await openPendencias(root);
+    const pend = pendenciasText(root);
+    expect(pend).toContain('Pendências (1)');
+    expect(pend).toContain('Remover: Mercado ficticio');
+    expect(pend).toContain('não sincronizou');
+    expect(pend).toContain('Este lançamento mudou em outro aparelho e não foi removido. Confira a lista e tente de novo.');
+    expect(pressables(root, 'Tentar de novo: Remover: Mercado ficticio')).toHaveLength(1);
+    expect(pressables(root, 'Descartar: Remover: Mercado ficticio')).toHaveLength(1);
 
     await press(root, 'Tentar de novo: Remover: Mercado ficticio');
     expect(testState.offline.retry).toHaveBeenCalledWith('delete:9');
@@ -2247,6 +2337,8 @@ describe('finances list with the offline queue', () => {
       await flushMicrotasks();
     });
     text = getAllText(root);
+    expect(pendenciasIcon(root)).toBeNull();
+    expect(pendenciasSheet(root)).toBeNull();
     expect(text).not.toContain('Descartar remoção?');
     expect(testState.offline.discard).toHaveBeenCalledOnce();
     expect(text).toContain('Mercado ficticio | 24/12/2026 · Alimentação | − R$ 123,45');
@@ -2264,10 +2356,17 @@ describe('finances list with the offline queue', () => {
     await act(async () => { await flushMicrotasks(); });
 
     const text = getAllText(root);
-    expect(text).toContain('Pendências (1)');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
     expect(text).toContain('não sincronizou');
-    expect(text).toContain('Tentar de novo');
-    expect(text).toContain('Descartar');
+    expect(text).not.toContain('Tentar de novo');
+    expect(text).not.toContain('Descartar');
+    // O toque no ícone abre a lista com as duas ações.
+    await openPendencias(root);
+    const pend = pendenciasText(root);
+    expect(pend).toContain('Remover: Mercado ficticio');
+    expect(pend).toContain('não sincronizou');
+    expect(pend).toContain('Tentar de novo');
+    expect(pend).toContain('Descartar');
     expect(testState.alert).not.toHaveBeenCalled();
   });
 
@@ -2280,8 +2379,10 @@ describe('finances list with the offline queue', () => {
     // A linha que já está sendo removida não aparece na lista (vive só em Pendências).
     expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
     expect(textOfListWithout(root)).not.toContain('Mercado ficticio');
-    expect(getAllText(root)).toContain('Pendências (2)');
-    expect(getAllText(root)).toContain('Remover: Mercado ficticio');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (2)');
+    await openPendencias(root);
+    expect(pendenciasText(root)).toContain('Remover: Mercado ficticio');
+    await closePendencias(root);
     // O total já não conta a remoção pendente, mas conta a criação local ainda pendente.
     expect(getAllText(root)).toContain(money(35));
   });
@@ -2289,8 +2390,9 @@ describe('finances list with the offline queue', () => {
   it('shows a pending local create in the list, with its badge, included in the month total', async () => {
     setOffline({ items: [localCreate()] });
     const root = await renderScreen();
-    // UX-006: online e a correr bem, o cartão só aparece passado o limite declarado.
+    // UX-006: online e a correr bem, o ícone só aparece passado o limite declarado.
     expect(getAllText(root)).not.toContain('Pendências');
+    expect(pendenciasIconLabel(root)).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
     const text = getAllText(root);
 
@@ -2303,10 +2405,12 @@ describe('finances list with the offline queue', () => {
     expect(pressables(root, 'Remover Padaria ficticia')).toHaveLength(1);
     await tap(root, 'Editar Padaria ficticia');
     expect(testState.push).toHaveBeenCalledWith({ pathname: '/transaction-edit', params: { id: 'local:1', kind: 'expense' } });
-    expect(text).toContain('Pendências (1)');
-    // UX-004: o cartão mostra a data como a lista do mês (dd/mm/aaaa), já não o valor em bruto.
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    // A lista de Pendências (atrás do ícone) mostra o subtítulo com a data como a lista do mês.
+    await openPendencias(root);
     const [year, month] = localMonth().split('-');
-    expect(text).toContain(`Despesa · R$ 25,00 · 24/${month}/${year}`);
+    expect(pendenciasText(root)).toContain(`Despesa · R$ 25,00 · 24/${month}/${year}`);
+    await closePendencias(root);
   });
 
   it('removing a local create takes it out at the tap, cancels it through the queue without any server call and drops the total', async () => {
@@ -2348,8 +2452,11 @@ describe('finances list with the offline queue', () => {
     const root = await renderScreen();
     const text = getAllText(root);
 
-    expect(text).toContain('Pendências (1)');
-    expect(text).toContain('Viagem ficticia');
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    expect(text).not.toContain('Viagem ficticia');
+    await openPendencias(root);
+    expect(pendenciasText(root)).toContain('Viagem ficticia');
+    await closePendencias(root);
     expect(text).toContain(money(133.45));
     expect(text).not.toContain(money(433.45));
     const listSection = listText(root);
@@ -2363,9 +2470,14 @@ describe('finances list with the offline queue', () => {
     const text = getAllText(root);
 
     expect(text).toContain('não sincronizou');
-    expect(text).toContain('O servidor recusou este lançamento. Toque em Tentar de novo ou Descartar.');
+    expect(text).not.toContain('O servidor recusou este lançamento. Toque em Tentar de novo ou Descartar.');
+    expect(pressables(root, 'Editar Padaria ficticia')).toHaveLength(0);
+    expect(pressables(root, 'Remover Padaria ficticia')).toHaveLength(0);
+    await openPendencias(root);
+    expect(pendenciasText(root)).toContain('O servidor recusou este lançamento. Toque em Tentar de novo ou Descartar.');
     expect(pressables(root, 'Tentar de novo: Padaria ficticia')).toHaveLength(1);
     expect(pressables(root, 'Descartar: Padaria ficticia')).toHaveLength(1);
+    await closePendencias(root);
     // A criação que falhou continua visível e contada no total até ser descartada ou enviada.
     expect(text).toContain(money(158.45));
     // Nenhum aviso de remoção para falha de criação.
@@ -2429,16 +2541,23 @@ describe('finances list with the offline queue', () => {
       const text = getAllText(root);
       const listSection = listText(root);
 
-      expect(text).toContain('Pendências (1)');
-      expect(text).toContain('conflito');
-      expect(text).toContain('Alteração: Mercado editado no celular');
+      expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+      // O conflito aparece no selo da linha do mês; o título e a ação ficam na lista, atrás do ícone.
+      expect(text).not.toContain('Alteração: Mercado editado no celular');
+      expect(text).not.toContain('Resolver conflito');
+      expect(listSection).toContain('conflito');
       expect(listSection).toContain('Mercado ficticio');
       expect(listSection).not.toContain('Mercado editado no celular');
       expect(text).toContain(money(133.45));
       expect(pressables(root, 'Editar Mercado ficticio')).toHaveLength(0);
       expect(pressables(root, 'Remover Mercado ficticio')).toHaveLength(0);
+      await openPendencias(root);
+      const pend = pendenciasText(root);
+      expect(pend).toContain('Alteração: Mercado editado no celular');
+      expect(pend).toContain('conflito');
       expect(pressables(root, 'Resolver conflito: Alteração: Mercado editado no celular')).toHaveLength(1);
       expect(pressables(root, 'Tentar de novo: Alteração: Mercado editado no celular')).toHaveLength(0);
+      await closePendencias(root);
       // Conflito já existente ao abrir não dispara aviso nem diálogo por cima da lista.
       expect(testState.alert).not.toHaveBeenCalled();
       expect(text).not.toContain('Alteração em conflito');
@@ -2449,6 +2568,7 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [conflictedEdit] });
       const root = await renderScreen();
 
+      await openPendencias(root);
       await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
       let text = getAllText(root);
       expect(text).toContain('Alteração em conflito');
@@ -2479,10 +2599,12 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [conflictedEdit] });
       const root = await renderScreen();
 
+      await openPendencias(root);
       await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
       await press(root, 'Ficar com o do servidor');
       expect(testState.offline.resolveConflict).toHaveBeenLastCalledWith('update:1', { type: 'use-server' });
 
+      await openPendencias(root);
       await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
       await press(root, 'Manter os dois');
       expect(testState.offline.resolveConflict).toHaveBeenLastCalledWith('update:1', { type: 'keep-both' });
@@ -2493,6 +2615,7 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [conflictedEdit] });
       const root = await renderScreen();
 
+      await openPendencias(root);
       await press(root, 'Resolver conflito: Alteração: Mercado editado no celular');
       await press(root, 'Manter o do celular');
       const text = getAllText(root);
@@ -2534,11 +2657,18 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [removalConflict] });
       const root = await renderScreen();
 
+      expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
       const text = getAllText(root);
       expect(text).toContain('conflito');
-      expect(text).toContain('Remover: Mercado ficticio');
-      expect(text).not.toContain('Tentar de novo: Remover: Mercado ficticio');
-      expect(text).not.toContain('Descartar: Remover: Mercado ficticio');
+      expect(text).not.toContain('Resolver conflito');
+      await openPendencias(root);
+      const pend = pendenciasText(root);
+      expect(pend).toContain('Remover: Mercado ficticio');
+      expect(pend).toContain('conflito');
+      expect(pend).not.toContain('Tentar de novo');
+      expect(pend).not.toContain('Descartar');
+      expect(pressables(root, 'Tentar de novo: Remover: Mercado ficticio')).toHaveLength(0);
+      expect(pressables(root, 'Descartar: Remover: Mercado ficticio')).toHaveLength(0);
 
       await press(root, 'Resolver conflito: Remover: Mercado ficticio');
       const dialogText = getAllText(root);
@@ -2563,15 +2693,20 @@ describe('finances list with the offline queue', () => {
       };
       setOffline({ items: [pendingEdit] });
       const root = await renderScreen();
-      // UX-006: online e a correr bem, o cartão só aparece passado o limite declarado.
+      // UX-006: online e a correr bem, o ícone só aparece passado o limite declarado.
       expect(getAllText(root)).not.toContain('Pendências');
+      expect(pendenciasIconLabel(root)).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1500); await flushMicrotasks(); });
       const text = getAllText(root);
       const listSection = listText(root);
 
-      expect(text).toContain('Pendências (1)');
-      expect(text).toContain('Alteração: Mercado corrigido');
-      expect(text).toContain('aguardando sincronizar');
+      expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+      expect(text).not.toContain('Alteração: Mercado corrigido');
+      await openPendencias(root);
+      expect(pendenciasText(root)).toContain('Alteração: Mercado corrigido');
+      expect(pendenciasText(root)).toContain('aguardando sincronizar');
+      await closePendencias(root);
+      expect(listSection).toContain('aguardando sincronizar');
       expect(listSection).toContain('Mercado corrigido');
       expect(listSection).not.toContain('Mercado ficticio');
       expect(text).toContain(money(210));
@@ -2589,6 +2724,8 @@ describe('finances list with the offline queue', () => {
       setOffline({ items: [failedEdit] });
       const root = await renderScreen();
 
+      expect(pressables(root, 'Tentar de novo: Alteração: Mercado recusado')).toHaveLength(0);
+      await openPendencias(root);
       expect(pressables(root, 'Tentar de novo: Alteração: Mercado recusado')).toHaveLength(1);
       await press(root, 'Descartar: Alteração: Mercado recusado');
       expect(getAllText(root)).toContain('Descartar alteração?');
@@ -2854,13 +2991,19 @@ describe('b16 physical QA findings: month switch with failing load (E2/E4) and u
     expect(headerOf(root)).toContain(money(133.45));
     // Nada de "Removido" nem de total descontado: o item continua no servidor e na lista.
     expect(getAllText(root)).not.toContain('Removido');
-    // Pendências com Tentar de novo / Descartar.
+    // Pendências (atrás do ícone) com Tentar de novo / Descartar.
+    expect(pendenciasIconLabel(root)).toBe('Pendências (1)');
+    await openPendencias(root);
     expect(pressables(root, 'Tentar de novo: Remover: QA B16 Um')).toHaveLength(1);
+    expect(pressables(root, 'Descartar: Remover: QA B16 Um')).toHaveLength(1);
+    await closePendencias(root);
+    expect(pressables(root, 'Tentar de novo: Remover: QA B16 Um')).toHaveLength(0);
     // Reconsulta que acha o item (a fila segue com ele): a lista continua coerente com o servidor.
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); await flushMicrotasks(); });
     expect(listText(root)).toContain('QA B16 Um | 23/12/2026 · Transporte | não sincronizou | − R$ 10,00');
     expect(headerOf(root)).toContain(money(133.45));
     // Descartar uma remoção sem confirmação não afirma que o lançamento continua na lista.
+    await openPendencias(root);
     await press(root, 'Descartar: Remover: QA B16 Um');
     expect(getAllText(root)).toContain('A remoção deixa de ser tentada. Se o lançamento ainda existir no servidor, ele continua na sua lista.');
     expect(getAllText(root)).not.toContain('O lançamento continua na sua lista e não será removido.');
